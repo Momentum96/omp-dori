@@ -207,19 +207,19 @@ async fn a_running_session_obeys_the_current_local_path_and_managed_choice() {
     lane.config.send_replace(configured(None));
     let why = lane.refusal(Workflow::Super).await;
     assert!(why.contains("no longer configured"), "{why}");
-    assert!(lane.session.workflows().await.is_empty());
+    assert_eq!(lane.session.workflows().await, [] as [Workflow; 0]);
 
     lane.config
         .send_replace(configured(Some("/plugins/another-copy")));
     lane.refusal(Workflow::Super).await;
-    assert!(lane.session.workflows().await.is_empty());
+    assert_eq!(lane.session.workflows().await, [] as [Workflow; 0]);
 
     lane.config.send_replace(configured(Some(LOCAL)));
     let now = now_ms();
     lane.switch_managed(true, now - 1).await;
     let why = lane.refusal(Workflow::Super).await;
     assert!(why.contains("while managed Superkit is off"), "{why}");
-    assert!(lane.session.workflows().await.is_empty());
+    assert_eq!(lane.session.workflows().await, [] as [Workflow; 0]);
 
     lane.switch_managed(false, now).await;
     let outcome = lane

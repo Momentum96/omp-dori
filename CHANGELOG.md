@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- In Discord, choose `/super`, `/super-plan`, `/super-research`, `/super-run` or
+  `/super-graph` to start work in a new public thread or continue in an existing work
+  thread. To use a Superkit plugin already loaded by OMP in local headless work sessions,
+  set `superkit_local_path` under `[sessions]`. Remove this setting before rolling back
+  to 0.3.0 or earlier.
 - Every Cataly install now includes Discord voice, carrier calls and the live Discord
   panel. Voice and calls are off by default. To turn off the panel, set `destination = ""`
   under `[ops]`. Run `cataly update` as usual from either Core or Full 0.3.0. You can
