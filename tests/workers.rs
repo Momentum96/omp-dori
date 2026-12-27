@@ -2027,7 +2027,7 @@ fn offline_workflow_launch_does_not_become_an_ordinary_brief_on_rollback() {
             managed["reason"]
                 .as_str()
                 .unwrap()
-                .contains("does not advertise managed super-plan")
+                .contains("does not advertise super-plan")
         );
         assert!(!remote_text(&managed).contains("Plan this, do not implement it."));
     }

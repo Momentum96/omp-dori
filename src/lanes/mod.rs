@@ -35,6 +35,7 @@ mod startup;
 mod status;
 mod supervisor;
 mod thread_start;
+mod workflow;
 mod workspace;
 
 use std::collections::HashMap;
@@ -63,6 +64,7 @@ use crate::store::{Store, StoreError};
 use crate::sys::latency::Latency;
 use crate::sys::now_ms;
 use record::{OpenInput, Record, State};
+use thread_start::ThreadStart;
 
 /// An action waits this long for its turn on a lane (LANE req. 31, EVR req. 60).
 const TURN_WAIT: Duration = Duration::from_secs(30);
@@ -169,7 +171,7 @@ pub(crate) trait Threads: Send + Sync {
         thread: &'a str,
         status: ThreadStatus,
     ) -> BoxFut<'a, Result<(), String>>;
-    /// Creates a public thread from an owner message after checking its source (DISC-IN-22): a
+    /// An acknowledged native command has no source message. With a message, check its source (DISC-IN-22): a
     /// post in the work-session forum with the working status, else a thread on the message.
     /// `alone`: the message already has another work session's thread (Discord gives a message
     /// one), so this one starts beside it. Return as soon as Discord acknowledges the thread;
@@ -177,7 +179,7 @@ pub(crate) trait Threads: Send + Sync {
     fn create<'a>(
         &'a self,
         room: &'a str,
-        message: &'a str,
+        message: Option<&'a str>,
         title: &'a str,
         alone: bool,
     ) -> BoxFut<'a, Result<NewThread, (bool, String)>>;
@@ -1623,16 +1625,7 @@ impl<R: Runtime> Lanes<R> {
         {
             return Ok(result);
         }
-        if valid.workflow.is_some() {
-            if valid.worker.is_none()
-                && config.sessions.runtime == crate::config::session::RuntimeKind::Tern
-            {
-                return Err("managed workflows need a headless work session".into());
-            }
-            if !crate::omp::superkit::enabled(&self.env.store).await? {
-                return Err("managed Superkit is off; omit workflow for ordinary work".into());
-            }
-        }
+        self.check_workflow(&valid, &config).await?;
         if let Some((q, _)) =
             docs::get::<queue::Queued>(&self.env.store, docs::QUEUED, &valid.key).await?
             && q.reserves()
@@ -1666,7 +1659,13 @@ impl<R: Runtime> Lanes<R> {
             return Ok(queued);
         }
         let result = self
-            .open_one(valid, open.request_id.clone(), digest, thread_from, kickoff)
+            .open_one(
+                valid,
+                open.request_id.clone(),
+                digest,
+                thread_from.as_deref().map(ThreadStart::Message),
+                kickoff,
+            )
             .await;
         let (outcome, note) = result?;
         Ok(match note {
@@ -1826,7 +1825,7 @@ impl<R: Runtime> Lanes<R> {
         valid: &record::Validated,
         request_id: Option<&str>,
         digest: &str,
-        thread_from: Option<&str>,
+        thread_from: Option<ThreadStart<'_>>,
         has_kickoff: bool,
     ) -> Result<(Record, Revision, Admission<'_>, Option<String>), String> {
         let prior = self.open_row(&valid.key).await?;
@@ -1895,7 +1894,7 @@ impl<R: Runtime> Lanes<R> {
         if !empty && let Some(word) = &valid.owner_word {
             // Refuse known bad inputs before spending the override on a thread or checkout.
             // The path is checked again at Git time, after any thread creation.
-            if let Some(source) = thread_from {
+            if let Some(ThreadStart::Message(source)) = thread_from {
                 Self::thread_source(source)?;
             }
             if valid.worker.is_none()
@@ -1909,7 +1908,7 @@ impl<R: Runtime> Lanes<R> {
         }
         let reserved = self.reserve_workspace(valid, digest, reserved).await?;
         if let Some(source) = thread_from {
-            rec.thread = Some(self.thread_for(&rec.key, &rec.title, source).await?);
+            rec.thread = Some(self.start_thread(&rec.key, &rec.title, source).await?);
         }
         // Record first, then spawn (LANE req. 15c).
         let (rev, note) = self
@@ -1961,7 +1960,7 @@ impl<R: Runtime> Lanes<R> {
         valid: record::Validated,
         request_id: Option<String>,
         digest: String,
-        thread_from: Option<String>,
+        thread_from: Option<ThreadStart<'_>>,
         kickoff: Option<String>,
     ) -> Result<(String, Option<String>), String> {
         let empty = valid.checkout.is_none();
@@ -1977,7 +1976,7 @@ impl<R: Runtime> Lanes<R> {
                 &valid,
                 request_id.as_deref(),
                 &digest,
-                thread_from.as_deref(),
+                thread_from,
                 kickoff.is_some(),
             )
             .await?;
@@ -2241,14 +2240,10 @@ impl<R: Runtime> Lanes<R> {
             return self.steer(&rec, session.as_ref(), text, id).await;
         }
         if let SendMode::Workflow(workflow) = mode {
-            if !crate::omp::superkit::enabled(&self.env.store).await? {
-                return Err("managed Superkit is off; omit workflow for ordinary work".into());
-            }
+            self.workflow_enabled(workflow, rec.worker.is_none(), &self.cfg())
+                .await?;
             if rec.look_only || !session.workflows().await.contains(&workflow) {
-                return Err(format!(
-                    "this lane does not advertise managed {}",
-                    workflow.name()
-                ));
+                return Err(format!("this lane does not advertise {}", workflow.name()));
             }
         }
         let message = Message {
@@ -3788,10 +3783,11 @@ mod tests {
         fn create<'a>(
             &'a self,
             _: &'a str,
-            message: &'a str,
+            message: Option<&'a str>,
             _: &'a str,
             alone: bool,
         ) -> BoxFut<'a, Result<NewThread, (bool, String)>> {
+            let message = message.unwrap();
             self.made.lock().unwrap().push((message.to_string(), alone));
             let answer = self.answers.lock().unwrap().remove(0).map(|id| NewThread {
                 id,
@@ -3857,11 +3853,15 @@ mod tests {
         let threads = answers(vec![Ok("51".into()), Ok("52".into())]);
         let lanes = making(&store, &dir, &threads);
         assert_eq!(
-            lanes.thread_for("first", "First", SOURCE).await,
+            lanes
+                .start_thread("first", "First", ThreadStart::Message(SOURCE))
+                .await,
             Ok("discord:51".to_string())
         );
         assert_eq!(
-            lanes.thread_for("second", "Second", SOURCE).await,
+            lanes
+                .start_thread("second", "Second", ThreadStart::Message(SOURCE))
+                .await,
             Ok("discord:52".to_string())
         );
         let message = "100000000000000040".to_string();
@@ -3876,11 +3876,15 @@ mod tests {
         );
         let restarted = making(&store, &dir, &threads);
         assert_eq!(
-            restarted.thread_for("second", "Second", SOURCE).await,
+            restarted
+                .start_thread("second", "Second", ThreadStart::Message(SOURCE))
+                .await,
             Ok("discord:52".to_string())
         );
         assert_eq!(
-            restarted.thread_for("first", "First", SOURCE).await,
+            restarted
+                .start_thread("first", "First", ThreadStart::Message(SOURCE))
+                .await,
             Ok("discord:51".to_string())
         );
         assert_eq!(threads.made.lock().unwrap().len(), 2, "nothing made again");
@@ -3893,12 +3897,16 @@ mod tests {
         let (store, _writer, dir) = crate::store::tests::open_temp("pending-thread");
         let threads = answers(vec![Err((true, "timed out".into()))]);
         let lanes = making(&store, &dir, &threads);
-        let first = lanes.thread_for("first", "First", SOURCE).await;
+        let first = lanes
+            .start_thread("first", "First", ThreadStart::Message(SOURCE))
+            .await;
         assert!(
             first.as_ref().is_err_and(|e| e.contains("left pending")),
             "{first:?}"
         );
-        let second = lanes.thread_for("second", "Second", SOURCE).await;
+        let second = lanes
+            .start_thread("second", "Second", ThreadStart::Message(SOURCE))
+            .await;
         assert!(
             second.as_ref().is_err_and(|e| e.contains("pending")),
             "{second:?}"
@@ -3918,14 +3926,20 @@ mod tests {
             None,
         );
         let lanes = making(&store, &dir, &threads);
-        lanes.thread_for("first", "First", SOURCE).await.unwrap();
-        let mut second = std::pin::pin!(lanes.thread_for("second", "Second", SOURCE));
+        lanes
+            .start_thread("first", "First", ThreadStart::Message(SOURCE))
+            .await
+            .unwrap();
+        let mut second =
+            std::pin::pin!(lanes.start_thread("second", "Second", ThreadStart::Message(SOURCE)));
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
                 result = &mut second => panic!("opener has no answer: {result:?}"),
                 () = threads.posting.notified() => {}
             }
-            let third = lanes.thread_for("third", "Third", SOURCE).await;
+            let third = lanes
+                .start_thread("third", "Third", ThreadStart::Message(SOURCE))
+                .await;
             assert_eq!(third, Err("thread not created: no permission".into()));
         })
         .await
@@ -3937,10 +3951,13 @@ mod tests {
         let (store, _writer, dir) = crate::store::tests::open_temp("interrupted-opener");
         let threads = with_opener(vec![Ok("51".into()), Ok("52".into())], None);
         let lanes = making(&store, &dir, &threads);
-        lanes.thread_for("first", "First", SOURCE).await.unwrap();
+        lanes
+            .start_thread("first", "First", ThreadStart::Message(SOURCE))
+            .await
+            .unwrap();
         let posting = threads.posting.notified();
         {
-            let opening = lanes.thread_for("second", "Second", SOURCE);
+            let opening = lanes.start_thread("second", "Second", ThreadStart::Message(SOURCE));
             tokio::select! {
                 result = opening => panic!("opener has no answer: {result:?}"),
                 result = tokio::time::timeout(Duration::from_secs(5), posting) => {
@@ -3958,7 +3975,7 @@ mod tests {
         assert_eq!(receipt.state, "created");
         assert_eq!(receipt.thread.as_deref(), Some("52"));
         let why = restarted
-            .thread_for("second", "Second", SOURCE)
+            .start_thread("second", "Second", ThreadStart::Message(SOURCE))
             .await
             .unwrap_err();
         assert!(
@@ -3976,9 +3993,12 @@ mod tests {
             Some(Posted::Rejected("missing permission".into())),
         );
         let lanes = making(&store, &dir, &threads);
-        lanes.thread_for("first", "First", SOURCE).await.unwrap();
+        lanes
+            .start_thread("first", "First", ThreadStart::Message(SOURCE))
+            .await
+            .unwrap();
         let why = lanes
-            .thread_for("second", "Second", SOURCE)
+            .start_thread("second", "Second", ThreadStart::Message(SOURCE))
             .await
             .unwrap_err();
         assert!(

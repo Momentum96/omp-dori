@@ -249,7 +249,7 @@ impl<R: Runtime> Lanes<R> {
                     rec,
                     rev,
                     &format!(
-                        "the bound session does not advertise managed {}; no kickoff was sent",
+                        "the bound session does not advertise {}; no kickoff was sent",
                         workflow.name()
                     ),
                 )

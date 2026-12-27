@@ -438,7 +438,7 @@ mod tests {
         fn create<'a>(
             &'a self,
             _: &'a str,
-            _: &'a str,
+            _: Option<&'a str>,
             _: &'a str,
             _: bool,
         ) -> BoxFut<'a, Result<crate::lanes::NewThread, (bool, String)>> {

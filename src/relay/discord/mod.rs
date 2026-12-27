@@ -52,6 +52,7 @@ pub(crate) mod tap;
 pub(crate) mod threadless;
 pub(crate) mod threads;
 pub(crate) mod types;
+mod workflow;
 
 use super::http::{self, Base, Kind, Outcome, Policy, Response};
 use super::text::{self, Checks, DISCORD_LIMIT};
