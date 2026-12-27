@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- In Discord, choose `/super`, `/super-plan`, `/super-research`, `/super-run` or
+  `/super-graph` to start work in a new public thread or continue in an existing work
+  thread. To use a Superkit plugin already loaded by OMP in local headless work sessions,
+  set `superkit_local_path` under `[sessions]`. Remove this setting before rolling back
+  to 0.3.1 or earlier.
+
 ## 0.3.1 (2026-12-27)
 
 - On Unix, OMP can reach your keyring when the hub has your login's runtime directory
