@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A progress report now goes through even if the shared work tool includes submission
+  evidence. Only a submission uses that evidence.
+
 ## 0.3.1 (2026-12-27)
 
 - On Unix, OMP can reach your keyring when the hub has your login's runtime directory
