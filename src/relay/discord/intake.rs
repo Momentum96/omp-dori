@@ -2220,7 +2220,7 @@ async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
                     {
                         "type": CommandOptionType::String,
                         "name": "account",
-                        "description": "Account ID from /usage-reset (provider/numeric-id)",
+                        "description": "Reset from /usage-reset (provider/numeric-id or provider/numeric-id:reset-id)",
                         "required": false
                     },
                     {
