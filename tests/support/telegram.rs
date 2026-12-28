@@ -341,6 +341,7 @@ async fn answer(
                     };
                     ok(json!({
                         "message_id": id, "chat": {"id": body["chat_id"], "type": kind},
+                        "message_thread_id": body["message_thread_id"],
                         "text": body["text"]
                     }))
                 }

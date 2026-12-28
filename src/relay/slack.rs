@@ -65,7 +65,7 @@ const SEEN: &str = "hourglass_flowing_sand";
 /// The real Web API; tests use a loopback base instead.
 pub(crate) const API: &str = SlackClientHttpApiUri::SLACK_API_URI_STR;
 /// Answer parts (Slack advises 4,000 characters per message).
-const LIMIT: usize = 4000;
+pub(crate) const LIMIT: usize = 4000;
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Envelopes are acknowledged within 3 s (SLACK req. 38); admission gets this much of it.
 const ADMIT_WITHIN: Duration = Duration::from_millis(2500);
@@ -415,6 +415,16 @@ impl Api {
         };
         let mut v = self.post("chat.postMessage", body, Kind::Once).await?;
         // Slack can confirm the post without echoing the entire message.
+        if super::guidance::exact(text)
+            && let Some(post) = v.get("message")
+            && (field(post, "text") != Some(text) || field(post, "thread_ts") != thread)
+        {
+            return Err(ApiError::unreadable(
+                "Slack returned different guidance text or thread",
+                None,
+                Kind::Once,
+            ));
+        }
         match take_string(&mut v, "ts") {
             Some(ts) if field(&v, "channel") == Some(channel) && valid_ts(&ts) => Ok(ts),
             _ => Err(ApiError::unreadable(
@@ -789,6 +799,14 @@ fn standalone(m: &Value) -> bool {
             .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
 }
 
+/// The canonical destination for a reply, including an answer opening its own thread.
+pub(crate) fn answer_thread(room: &str, source: &str) -> Option<String> {
+    match room_of(room) {
+        Some((channel, None)) if valid_ts(source) => Some(format!("{channel}:{source}")),
+        _ => None,
+    }
+}
+
 impl Relay for SlackRelay {
     const NAME: &'static str = NAME;
     const REFUSED_FALLBACK: bool = false;
@@ -858,10 +876,7 @@ impl Relay for SlackRelay {
         room: &str,
         source: &str,
     ) -> impl Future<Output = Result<Option<String>, String>> + Send {
-        std::future::ready(Ok(match room_of(room) {
-            Some((channel, None)) if valid_ts(source) => Some(format!("{channel}:{source}")),
-            _ => None,
-        }))
+        std::future::ready(Ok(answer_thread(room, source)))
     }
 
     async fn post(

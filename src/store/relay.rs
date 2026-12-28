@@ -2107,24 +2107,47 @@ impl Reads {
         })
     }
 
-    /// A proposal is one exact, confirmed answer part. Bind the actual destination, including
-    /// any thread the answer followed, not just the room the owner asked in.
-    pub(crate) fn guidance_destination(
+    /// The final part contains a fresh proposal ID. Pick its outbox source, then prove
+    /// the entire original turn in order. Never combine parts of different follow-ups.
+    pub(crate) fn guidance_confirmed(
         &self,
         relay: &str,
         room: &str,
         request: &str,
-        text: &str,
-    ) -> rusqlite::Result<Option<String>> {
-        self.0
-            .query_row(
-                "SELECT destination FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
-                 AND (source = ?3 OR source BETWEEN ?3 || '~' AND ?3 || '~~') AND idx = 0 \
-                 AND state = 'confirmed' AND destination IS NOT NULL AND text = ?4",
-                params![relay, room, request, text],
-                |r| r.get(0),
-            )
-            .optional()
+        destination: &str,
+        parts: &[String],
+    ) -> rusqlite::Result<bool> {
+        let Some(last) = parts.last() else {
+            return Ok(false);
+        };
+        let mut statement = self.0.prepare(
+            "SELECT idx, text, state = 'confirmed' AND uncertain = 0 AND destination IS ?6 \
+                    AND remote IS NOT NULL AND files IS NULL \
+             FROM outbox_parts WHERE relay = ?1 AND room = ?2 AND turn = 0 AND source = (\
+                SELECT source FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
+                AND (source = ?3 OR source BETWEEN ?3 || '~' AND ?3 || '~~') \
+                AND turn = 0 AND idx = ?4 AND text = ?5) ORDER BY idx",
+        )?;
+        let mut rows = statement.query(params![
+            relay,
+            room,
+            request,
+            i64::try_from(parts.len() - 1).unwrap_or(i64::MAX),
+            last,
+            destination
+        ])?;
+        for (idx, expected) in (0_i64..).zip(parts) {
+            let Some(row) = rows.next()? else {
+                return Ok(false);
+            };
+            if row.get::<_, i64>(0)? != idx
+                || row.get_ref(1)?.as_str()? != expected
+                || !row.get::<_, bool>(2)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(rows.next()?.is_none())
     }
 
     /// Another selection for this proposal at or after the cited one invalidates it.
@@ -2609,6 +2632,55 @@ mod tests {
             parent: None,
             raw: "{}".into(),
         }
+    }
+
+    #[test]
+    fn guidance_needs_one_complete_unchanged_confirmed_turn_at_the_authorized_destination() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::schema::migrate(&mut db, std::path::Path::new("")).unwrap();
+        let reads = Reads(db);
+        let pieces = ["first".into(), "last with code".into()];
+        let confirmed = || {
+            reads
+                .guidance_confirmed("slack", "channel", "12", "thread", &pieces)
+                .unwrap()
+        };
+        let add = |source: &str, idx: i64, text: &str| {
+            reads.0.execute("INSERT INTO outbox_parts (relay,room,source,idx,text,nonce,destination,state,remote,created_ms,updated_ms) \
+                VALUES ('slack','channel',?1,?2,?3,'nonce','thread','confirmed','id',1,1)", params![source,idx,text]).unwrap();
+        };
+        add("12", 0, "first");
+        add("12~abcd", 1, "last with code");
+        assert!(!confirmed());
+        add("12~abcd", 0, "first");
+        assert!(confirmed());
+        for change in [
+            "text='modified'",
+            "destination='elsewhere'",
+            "destination=NULL",
+            "uncertain=1",
+            "state='pending'",
+            "state='dropped'",
+            "remote=NULL",
+            "turn=1",
+            "idx=3",
+        ] {
+            reads.0.execute_batch("SAVEPOINT damaged").unwrap();
+            reads
+                .0
+                .execute(
+                    &format!("UPDATE outbox_parts SET {change} WHERE source='12~abcd' AND idx=0"),
+                    [],
+                )
+                .unwrap();
+            assert!(!confirmed(), "{change}");
+            reads
+                .0
+                .execute_batch("ROLLBACK TO damaged; RELEASE damaged")
+                .unwrap();
+        }
+        add("12~abcd", 2, "unreviewed");
+        assert!(!confirmed());
     }
 
     #[test]

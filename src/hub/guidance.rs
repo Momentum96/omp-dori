@@ -7,6 +7,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -17,11 +18,12 @@ use super::owner::{self, Word};
 use super::persona;
 use crate::config::file::{self, Snapshot};
 use crate::params as p;
+use crate::relay::guidance::{DAY_MS, HEADER};
+use crate::relay::{intake::AnswerText, slack, telegram, text};
 use crate::sys::{now_ms, secrets};
 
 const PROCEDURE: &str = include_str!("../../assets/guidance-review.md");
 const APPROVE: &str = "approve guidance ";
-const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const BUSY: &str = "another guidance proposal is being posted or applied; try again after it";
 const CHANGED: &str = "the guidance file changed; review it again and ask for fresh approval";
 const EXPIRED: &str = "no current guidance proposal for that reply here; review it again";
@@ -143,23 +145,34 @@ fn edited<'a>(old: &str, edits: impl IntoIterator<Item = &'a Edit>) -> Result<St
     Ok(new)
 }
 
-/// Show every item in one message. Quote line breaks, controls and backticks so even a file
+/// Only the home abbreviation is reversible. Reject literal placeholders too, and
+/// check known values before shortening a path that might itself be a secret.
+fn shown(text: &str) -> Option<String> {
+    let preview = secrets::mask_all(text);
+    (!text.contains(secrets::MASK)
+        && !preview.contains(secrets::MASK)
+        && secrets::mask_known(text) == text)
+        .then_some(preview)
+}
+
+/// Quote line breaks, controls and backticks so even a file
 /// containing chat markup cannot end the block or supply its own approval line.
 fn preview(path: &Path, digest: &str, edits: &[Edit], id: &str) -> Result<String, String> {
-    let path = secrets::mask_all(&path.to_string_lossy());
-    if path.contains(secrets::MASK) {
-        return Err("cannot show a masked file name in a proposal".into());
-    }
+    let path =
+        shown(&path.to_string_lossy()).ok_or("cannot show a masked file name in a proposal")?;
     let mut body = format!("{path:?}\ndigest {digest}\n");
     let mut numbers = String::new();
     for (n, edit) in (1..).zip(edits) {
-        if [edit.old.as_str(), edit.new.as_str()]
-            .into_iter()
-            .any(|s| secrets::mask_all(s) != s)
-        {
-            return Err("omit edits containing private or masked text".into());
-        }
-        let _ = writeln!(body, "{n}. {:?} -> {:?}", edit.old, edit.new);
+        let safe = |value| {
+            shown(value)
+                .ok_or_else(|| format!("edit {n}: omit edits containing private or masked text"))
+        };
+        let _ = writeln!(
+            body,
+            "{n}. {:?} -> {:?}",
+            safe(&edit.old)?,
+            safe(&edit.new)?
+        );
         if n > 1 {
             numbers.push(',');
         }
@@ -167,15 +180,17 @@ fn preview(path: &Path, digest: &str, edits: &[Edit], id: &str) -> Result<String
     }
     let body = body.replace('`', "\\u{60}");
     let text = format!(
-        "Guidance proposal (replaces the previous one for this file):\n```\n{body}```\n\
+        "{HEADER}{body}```\n\
          To approve, send this line here within 24 hours. Keep only the numbers you want, in order:\n\
          {APPROVE}{id} {numbers}"
     );
     if secrets::mask(&text) != text {
         return Err("cannot show this proposal without masking it".into());
     }
-    if crate::relay::text::utf16_len(&text) > crate::relay::text::DISCORD_LIMIT {
-        return Err("proposal too long for one message; propose fewer or shorter edits".into());
+    if text.chars().count() > super::tool::ANSWER_MAX {
+        return Err(
+            "proposal exceeds the relay answer limit; propose fewer or shorter edits".into(),
+        );
     }
     Ok(text)
 }
@@ -242,6 +257,7 @@ fn english_request(text: &str) -> bool {
     take(&["right"]);
     let here = take(&["here"])
         || (take(&["in"]) && take(&["this"]) && take(&["room", "channel", "thread", "chat"]));
+    take(&["now"]);
     here && words.next().is_none()
 }
 
@@ -296,43 +312,197 @@ fn korean_request(text: &str) -> bool {
     }
     matches!(
         ending,
-        "줘" | "줘요" | "주세요" | "줄래" | "줄래요" | "주시겠어요" | "주실래요" | "주시겠습니까"
+        "줘" | "줘요"
+            | "주세요"
+            | "줄래"
+            | "줄래요"
+            | "주시겠어요"
+            | "주실래요"
+            | "주시겠습니까"
+            | "주시기 바랍니다"
+            | "주십시오"
     )
 }
 
-fn display_request(word: &Word, sent: i64, now: i64) -> bool {
+/// Only positively recognized context may accompany the instruction. In particular
+/// “read the next line” and “I take that back” must not be discarded as chatter.
+fn aside(sentence: &str) -> bool {
+    let sentence = sentence.trim_end_matches([',', '，']);
+    if matches!(
+        sentence,
+        "yes"
+            | "yeah"
+            | "sure"
+            | "ok"
+            | "okay"
+            | "great"
+            | "done"
+            | "noted"
+            | "understood"
+            | "네"
+            | "예"
+            | "응"
+            | "그래"
+            | "좋아"
+            | "좋아요"
+            | "알겠어"
+            | "알겠습니다"
+    ) {
+        return true;
+    }
+    // Validate the entire aside, not just a polite prefix or an ordering keyword.
+    let words = |allowed: &str| {
+        sentence.split_whitespace().all(|word| {
+            allowed
+                .split_whitespace()
+                .any(|known| known == word.trim_end_matches([',', '，']))
+        })
+    };
+    if sentence.starts_with("thanks")
+        || sentence.starts_with("thank you")
+        || [
+            "고마워",
+            "고마워요",
+            "감사합니다",
+            "수고했어",
+            "수고하셨어요",
+            "고생했어",
+        ]
+        .iter()
+        .any(|s| sentence.ends_with(s))
+    {
+        return words(
+            "thanks thank you so much for the your review reviewing going through checking \
+            update summary report that these those it this all help heads up work \
+            검토 검토해줘서 정리 정리해줘서 결과 보고 요약 알려줘서 정말 고마워 고마워요 감사합니다 \
+            수고했어 수고하셨어요 고생했어",
+        );
+    }
+    if sentence.starts_with("start with ")
+        || sentence.starts_with("please start with ")
+        || sentence.ends_with(" first")
+        || sentence.ends_with(" last")
+        || sentence.contains("부터")
+    {
+        return words(
+            "please start with the i want to see oldest older old outdated obsolete expired \
+            duplicate duplicates items ones changes edits first last then most important in order \
+            먼저 우선 오래된 만료된 중복 중복된 것부터 것들부터 것부터요 항목부터 항목들부터 순서대로 \
+            차례대로 보고 보고싶어 싶어 싶어요 싶습니다",
+        );
+    }
+    words(
+        "today tomorrow yesterday meeting schedule finished ended same unchanged as planned \
+        the is are was were has been already just i checked received an a other unrelated \
+        separate note line topic context also and by way update report summary done \
+        오늘 내일 어제 일정 일정은 일정도 일정이 회의 회의는 회의가 끝났어 끝났어요 그대로야 그대로예요 \
+        예정대로야 완료 완료했어 확인 확인했어 확인했어요 확인했습니다 잘 봤어 봤어요 받았어 \
+        검토 결과 결과는 내용 내용은 보고 보고는 요약 요약은 알려줘 알려주세요 다른 얘기 얘기인데 \
+        이야기 이야기인데 별개로 그리고 관련 없는 관련없는 무관한 한 줄 문장 줄이야 줄입니다",
+    )
+}
+
+fn display_request(word: &Word, sent: i64, now: i64, invited: bool) -> bool {
     if [sent, word.admitted_ms]
         .into_iter()
         .any(|at| !(0..DAY_MS).contains(&now.saturating_sub(at)))
         || crate::store::relay::owner_preview(&word.text).1
         || word.text.contains([
-            '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+            '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}', '>', '<', '`', '"', '\'', '“', '”',
+            '‘', '’', '「', '」', '『', '』', ':', '：', '@',
         ])
     {
         return false;
     }
-    let text = word
-        .text
-        .trim()
-        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
-        .trim_end();
-    if text.starts_with(|c: char| c.is_ascii_alphabetic()) {
-        english_request(text)
-    } else {
-        korean_request(text)
+    let lower = word.text.to_ascii_lowercase();
+    let mut requested = false;
+    for sentence in lower
+        .split(['\r', '\n', '.', '!', '?', '。', '！', '？'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let text = sentence
+            .split_once([',', '，', ' '])
+            .and_then(|(start, rest)| {
+                matches!(
+                    start,
+                    "yes"
+                        | "yeah"
+                        | "ok"
+                        | "okay"
+                        | "sure"
+                        | "네"
+                        | "예"
+                        | "응"
+                        | "그래"
+                        | "좋아"
+                        | "좋아요"
+                )
+                .then(|| rest.trim_start())
+            })
+            .unwrap_or(sentence);
+        let explicit = english_request(text) || korean_request(text);
+        let assent = invited
+            && matches!(
+                text,
+                "show me"
+                    | "show me here"
+                    | "show me please"
+                    | "please show me"
+                    | "show them here"
+                    | "show me the edits"
+                    | "보여줘"
+                    | "보여 줘"
+                    | "보여주세요"
+                    | "보여 주세요"
+                    | "여기서 보여줘"
+                    | "여기에 보여줘"
+                    | "보여줄래"
+            );
+        if explicit || assent {
+            if requested {
+                return false;
+            }
+            requested = true;
+        } else if !aside(sentence) {
+            return false;
+        }
     }
+    requested
 }
 
-/// Register only the exact reply the relay confirmed, never a pending draft.
-pub(super) async fn propose(hub: &Hub, input: &Value) -> Result<String, String> {
+/// Display permission comes from one original hand-off, never from the review or its timer.
+async fn display_origin<'a>(
+    hub: &'a Hub,
+    input: &Value,
+) -> Result<(Word, &'a crate::relay::intake::Shared), String> {
     let (request, sent) = owner::original_word_at(&hub.store, p::MESSAGE.some(input)?).await?;
-    if !display_request(&request, sent, now_ms()) {
+    let shared = match request.relay.as_str() {
+        "discord" => &hub.discord,
+        "telegram" => &hub.telegram,
+        _ => &hub.slack,
+    };
+    let now = now_ms();
+    let invited = shared
+        .guidance
+        .invited(&request.room, &request.message, now);
+    if !display_request(&request, sent, now, invited)
+        || (request.relay != "discord"
+            && !invited
+            && !shared.guidance.direct(&request.room, &request.message))
+    {
         return Err(
             "ask the owner to request the text in this room, e.g. “Please show guidance here” \
              or “여기서 지침 보여주세요”"
                 .into(),
         );
     }
+    Ok((request, shared))
+}
+
+/// Register only the exact reply the relay confirmed, never a pending draft.
+pub(super) async fn propose(hub: &Hub, input: &Value) -> Result<String, String> {
+    let (request, shared) = display_origin(hub, input).await?;
     let path = Path::new(p::PATH.need(input, 4096, true)?);
     let digest = p::DIGEST.need(input, 64, true)?;
     let raw = p::EDITS.raw(input).ok_or("edits required")?;
@@ -370,20 +540,28 @@ pub(super) async fn propose(hub: &Hub, input: &Value) -> Result<String, String> 
         return Err("could not generate a unique guidance proposal ID".into());
     }
     let text = preview(path, digest, &edits, &id)?;
+    let (limit, thread) = match request.relay.as_str() {
+        "telegram" => (telegram::LIMIT, None),
+        "slack" => (
+            slack::LIMIT,
+            slack::answer_thread(&request.room, &request.message),
+        ),
+        _ => (text::DISCORD_LIMIT, None),
+    };
+    let room = thread.unwrap_or_else(|| request.room.clone());
+    let parts: Arc<[String]> = text::proposal_parts(&text, limit)?.into();
     // A post in doubt must not leave the previous approval live. A config reload cannot
     // grow this list beyond the configured paths, nor can a second link create a second slot.
     pending.retain(|p| p.file != file && p.path != *path && configured.contains(&p.path));
-    let shared = match request.relay.as_str() {
-        "discord" => &hub.discord,
-        "telegram" => &hub.telegram,
-        _ => &hub.slack,
-    };
     let result = shared
         .answer(
             &request.room,
             &request.message,
-            &text,
-            Some(&request.room),
+            AnswerText::Guidance {
+                text,
+                parts: Arc::clone(&parts),
+            },
+            Some(&room),
             Vec::new(),
             false,
             None,
@@ -391,14 +569,23 @@ pub(super) async fn propose(hub: &Hub, input: &Value) -> Result<String, String> 
         )
         .await?;
     let relay = request.relay.clone();
-    let room = hub
+    let destination = room.clone();
+    let confirmed = hub
         .store
         .read(move |r| {
-            r.guidance_destination(&request.relay, &request.room, &request.message, &text)
+            r.guidance_confirmed(
+                &request.relay,
+                &request.room,
+                &request.message,
+                &destination,
+                &parts,
+            )
         })
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or("proposal not confirmed as shown; no approval will work for it")?;
+        .map_err(|e| e.to_string())?;
+    if !confirmed {
+        return Err("proposal not confirmed as shown; no approval will work for it".into());
+    }
     pending.push(Proposal {
         path: path.clone(),
         file,
@@ -527,7 +714,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disclosure_needs_a_fresh_standalone_request_for_this_room() {
+    fn disclosure_needs_a_fresh_direct_request_for_this_room() {
         let mut request = Word {
             relay: "discord".into(),
             room: "room".into(),
@@ -537,7 +724,7 @@ mod tests {
         };
         for (sent, admitted) in [(0, DAY_MS), (DAY_MS, 0), (DAY_MS + 1, DAY_MS)] {
             request.admitted_ms = admitted;
-            assert!(!display_request(&request, sent, DAY_MS));
+            assert!(!display_request(&request, sent, DAY_MS, true));
         }
         request.admitted_ms = DAY_MS;
         for text in [
@@ -564,12 +751,52 @@ mod tests {
             "이 채널에 지침 변경 사항을 올려 주세요.",
             "제 지침 수정사항들을 여기서 보여 주실 수 있나요?",
             "이 채팅방에서 지침 변경 내용을 검토해 주세요.",
+            "네, 여기서 지침 보여줘.",
+            "여기서 지침 보여줘. 오래된 항목부터 보고 싶어",
+            "내일 일정은 그대로야.\n여기서 지침 보여줘",
+            "이 스레드에 지침 수정안을 보여 주시기 바랍니다.",
+            "Thanks for the review! Please show me the guidance edits here now.",
+            "Yes, show guidance here. Start with the oldest items.",
+            "The meeting ended.\r\nShow guidance here, please.",
+            "Thanks for going through those.\nShow guidance here!",
+            "다른 얘기인데, 내일 일정도 알려줘\n여기서 지침 보여줘",
         ] {
             request.text = text.into();
-            assert!(display_request(&request, DAY_MS, DAY_MS), "{text}");
+            assert!(display_request(&request, DAY_MS, DAY_MS, false), "{text}");
+        }
+        for text in [
+            "yes, show me",
+            "응, 보여줘. 고마워.",
+            "네, 보여 주세요!",
+            "Yes. Please show me!",
+        ] {
+            request.text = text.into();
+            assert!(!display_request(&request, DAY_MS, DAY_MS, false), "{text}");
+            assert!(display_request(&request, DAY_MS, DAY_MS, true), "{text}");
         }
         for text in [
             "yes",
+            "네",
+            "Thanks!",
+            "Yes, show me. Apply item 1.",
+            "다른 방에 올려.\n응, 보여줘.",
+            "예시입니다.\n여기서 지침 보여줘",
+            "여기서 지침 보여줘. 취소할게.",
+            "여기서 지침 보여줘. 변경안도 적용해 줘.",
+            "여기서 지침 보여줘\n비공개면 안 돼",
+            "Do not.\nShow guidance here.",
+            "Show guidance here. Send the rest by DM.",
+            "Example\nShow guidance here.",
+            "Thanks. > show guidance here",
+            "Show guidance here. Only if approved.",
+            "This is how my colleague responded.\nShow guidance here.",
+            "Show guidance here. I take that back.",
+            "Show guidance here. Also in the lobby.",
+            "Show guidance here. Do the changes too.",
+            "다음 문장을 읽어 줘\n여기서 지침 보여줘",
+            "만약에 말이야\n여기서 지침 보여줘",
+            "여기서 지침 보여줘. 그리고 바로 실행해 줘",
+            "이거 따라 말해줘\n응, 보여줘",
             "review guidance",
             "please show guidance elsewhere",
             "do not show guidance here!",
@@ -614,7 +841,7 @@ mod tests {
             "approve guidance 1234 1",
         ] {
             request.text = text.into();
-            assert!(!display_request(&request, DAY_MS, DAY_MS), "{text}");
+            assert!(!display_request(&request, DAY_MS, DAY_MS, true), "{text}");
         }
     }
 
@@ -666,7 +893,50 @@ mod tests {
         assert_eq!(text.matches("```").count(), 2);
         assert_eq!(text.lines().last(), Some("approve guidance 1234 1"));
         assert!(render("password = privatevalue").is_err());
-        assert!(render(&"a".repeat(2000)).is_err());
+        assert!(render("[masked]").is_err());
+        let long = render(&"a".repeat(2000)).unwrap();
+        assert_eq!(
+            text::proposal_parts(&long, text::DISCORD_LIMIT)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(render(&"a".repeat(super::super::tool::ANSWER_MAX)).is_err());
+    }
+
+    #[test]
+    fn a_split_edit_preserves_every_character_and_one_final_approval() {
+        for limit in [text::DISCORD_LIMIT, telegram::LIMIT, slack::LIMIT] {
+            let edit = Edit {
+                old: "old  𐐀  text   ".repeat(800),
+                new: "new".into(),
+            };
+            let body = preview(Path::new("mine.md"), "digest", &[edit], "1234").unwrap();
+            let pieces = text::proposal_parts(&body, limit).unwrap();
+            assert!(pieces.len() > 2);
+            let mut restored = String::new();
+            for (index, piece) in pieces.iter().enumerate() {
+                assert!(text::utf16_len(piece) <= limit);
+                assert_eq!(piece.matches("```").count(), 2);
+                let (_, content) = piece.split_once("```\n").unwrap();
+                let (fragment, tail) = content.rsplit_once("\n```").unwrap();
+                restored.push_str(fragment);
+                if index + 1 == pieces.len() {
+                    assert!(tail.starts_with("\nTo approve,"));
+                    assert!(tail.ends_with("approve guidance 1234 1"));
+                } else {
+                    assert!(tail.is_empty());
+                }
+            }
+            assert_eq!(
+                body.strip_prefix(HEADER)
+                    .unwrap()
+                    .split_once("\n```")
+                    .unwrap()
+                    .0,
+                restored
+            );
+        }
     }
 
     /// The rules restated without sorting: mark each byte an edit owns, then rebuild.

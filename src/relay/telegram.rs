@@ -258,7 +258,14 @@ impl Api {
             #[serde(skip_serializing_if = "Option::is_none")]
             parse_mode: Option<ParseMode>,
         }
-        let html = text::telegram_html(text);
+        // A preview is already escaped and fenced by the hub. Send it literally so
+        // the returned message can confirm every character without parsing markup.
+        let exact = super::guidance::exact(text);
+        let html = if exact {
+            None
+        } else {
+            text::telegram_html(text)
+        };
         let send = |formatted: Option<&str>| {
             let part = Part {
                 chat_id: chat,
@@ -287,6 +294,26 @@ impl Api {
             }
             outcome => outcome?,
         };
+        if exact {
+            #[derive(Deserialize)]
+            struct Receipt<'a> {
+                #[serde(borrow)]
+                chat: Chat<'a>,
+                message_thread_id: Option<i64>,
+                text: Cow<'a, str>,
+            }
+            let shown: Receipt<'_> = result(&response, Kind::Once)?;
+            if shown.chat.id != chat
+                || shown.message_thread_id.unwrap_or(1) != topic.unwrap_or(1)
+                || shown.text != text
+            {
+                return Err(ApiError::unreadable(
+                    "Telegram returned different guidance text or room",
+                    None,
+                    Kind::Once,
+                ));
+            }
+        }
         Self::sent_id(&response)
     }
 

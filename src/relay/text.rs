@@ -158,6 +158,32 @@ fn choose_cut(rest: &str, available: usize) -> Option<usize> {
     None
 }
 
+/// A proposal has one escaped code block and one indivisible approval paragraph.
+/// Use the normal UTF-16 cut points but never trim whitespace from inside an edit.
+pub(crate) fn proposal_parts(text: &str, limit: usize) -> Result<Vec<String>, String> {
+    let mut heading = super::guidance::HEADER;
+    let (mut body, approval) = text
+        .strip_prefix(heading)
+        .and_then(|rest| rest.rsplit_once("\n```\n"))
+        .ok_or("invalid guidance proposal")?;
+    let mut pieces = Vec::new();
+    loop {
+        // The header, fences and approval paragraph are ASCII.
+        let available = limit
+            .checked_sub(heading.len() + CLOSE.len() + 1 + approval.len())
+            .filter(|n| *n > CLOSE.len() + 1)
+            .ok_or("approval does not fit on this relay")?;
+        let Some(cut) = choose_cut(body, available) else {
+            pieces.push(format!("{heading}{body}{CLOSE}\n{approval}"));
+            return Ok(pieces);
+        };
+        let (piece, rest) = body.split_at(cut);
+        pieces.push(format!("{heading}{piece}{CLOSE}"));
+        heading = super::guidance::CONTINUED;
+        body = rest;
+    }
+}
+
 /// A relay message and whether its cut removed a line break from the answer.
 pub(crate) struct SplitPart {
     pub(crate) text: String,

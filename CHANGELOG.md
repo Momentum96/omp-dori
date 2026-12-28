@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Ask to see guidance edits here in English or Korean, even alongside other context.
+  You can reply “yes, show me” to a counts question in the same room. Long previews
+  now span messages, with one approval line at the end. Home paths display as `~`;
+  a private edit is refused by number. Only a separate numbered approval changes a file.
 - After failed checks and 15 minutes idle, Cataly tries to send at most one work
   alert per submission, even across hub restarts. It stays quiet while waiting for
   instructions after **Continue**. A new turn restores the usual active-goal alert

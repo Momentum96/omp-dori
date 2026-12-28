@@ -1161,6 +1161,101 @@ fn relay_delivered(hub: &TestHub, relay: &str, room: &str, message: &str) {
 }
 
 #[test]
+fn guidance_checks_the_whole_proposal_in_the_slack_thread_and_telegram_topic() {
+    let tg = FakeTelegram::start();
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(Some(&tg), Some(&slack), "");
+    slack.use_current_clock();
+    let long = "obsolete & old. ".repeat(300);
+    let original = format!("{long}\nKeep.\n");
+    let path = hub.private_file("rules.md", &original);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace(
+        "[lead]\n",
+        &format!(
+            "[lead]\nanswers = \"tool\"\ninstructions = \"{}\"\n",
+            path.display()
+        ),
+    ));
+    hub.start();
+    ready(&hub, &["slack", "telegram"]);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let (review, err) = lead.tool(&json!({"op":"guidance.review"}));
+    assert!(!err, "{review}");
+    let digest = review.trim().rsplit_once("digest ").unwrap().1;
+    let propose = |message: String| {
+        json!({"op":"guidance.propose", "message":message,
+        "path":path, "digest":digest, "edits":[{"old":long, "new":""}]})
+    };
+    let request = "Thanks for the review! Show the guidance edits here.";
+    let ts = slack.say(
+        GEN,
+        fake_slack::OWNER,
+        &format!("<@{}> {request}", fake_slack::ACCOUNT),
+        None,
+    );
+    relay_delivered(&hub, "slack", GEN, &ts);
+    let (said, err) = lead.tool(&propose(format!("slack:{GEN}/{ts}")));
+    assert!(!err, "{said}");
+    let posts = slack.calls("chat.postMessage");
+    assert_eq!(posts.len(), 2);
+    assert!(
+        posts
+            .iter()
+            .all(|s| s.body["channel"] == GEN && s.body["thread_ts"] == ts)
+    );
+    let posted = |body: &Value| body["text"].as_str().unwrap().to_string();
+    assert!(!posted(&posts[0].body).contains("approve guidance"));
+    assert!(posted(&posts[1].body).contains("approve guidance"));
+
+    let topic = |id: i64, text: &str| {
+        lead_idle(&hub);
+        let mut m = FakeTelegram::message(id, FakeTelegram::forum(), 7, text);
+        m["is_topic_message"] = json!(true);
+        m["message_thread_id"] = json!(5);
+        if id == 100 {
+            // The remaining prose says “show guidance here” only after removing “not”.
+            m["entities"] = json!([{"type":"code", "offset":5, "length":3}]);
+        }
+        tg.push("message", m);
+        relay_delivered(&hub, "telegram", "-100:5", &id.to_string());
+        format!("telegram:-100:5/{id}")
+    };
+    let (why, err) = lead.tool(&propose(topic(100, "show not guidance here")));
+    assert!(err && why.contains("show guidance here"), "{why}");
+    assert!(tg.calls("sendMessage").is_empty());
+    let (said, err) = lead.tool(&propose(topic(101, request)));
+    assert!(!err, "{said}");
+    let posts = tg.calls("sendMessage");
+    assert_eq!(posts.len(), 2);
+    assert!(
+        posts
+            .iter()
+            .all(|s| s.body["chat_id"] == -100 && s.body["message_thread_id"] == 5)
+    );
+    let approval = |s: &Value| posted(s).lines().last().unwrap().to_owned();
+    let prior = approval(&posts[1].body);
+    assert!(prior.starts_with("approve guidance "));
+
+    // A valid-looking message ID alone cannot confirm a modified first part. The
+    // suffix can still go out, but neither its code nor the previous one is live.
+    let message = topic(102, request);
+    tg.script_receipt(json!({"message_id":55,"chat":FakeTelegram::forum(),"message_thread_id":5,"text":"changed"}));
+    let (why, err) = lead.tool(&propose(message));
+    assert!(err && why.contains("uncertain"), "{why}");
+    let posts = tg.calls("sendMessage");
+    assert_eq!(posts.len(), 4);
+    let invalid = approval(&posts[3].body);
+    assert!(invalid.starts_with("approve guidance "));
+    for (id, code) in [(103, prior), (104, invalid)] {
+        let (why, err) = lead.tool(&json!({"op":"guidance.apply", "message":topic(id,&code)}));
+        assert!(err && why.contains("no current"), "{why}");
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn slack_preserves_authenticated_owner_words_for_guidance_after_the_bot_address() {
     let slack = FakeSlack::start();
     let mut hub = relay_hub(

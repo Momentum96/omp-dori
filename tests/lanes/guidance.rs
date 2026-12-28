@@ -217,6 +217,102 @@ fn assert_private_until_requested(
 }
 
 #[test]
+fn counts_link_only_the_next_display_assent_and_home_edits_stay_exact() {
+    let (fake, mut hub, mine, _) = hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let mut seq = 0;
+    let mut call = |input| {
+        seq += 1;
+        lead_tool(&mut b, &meta["session"], &format!("preview{seq}"), input)
+    };
+    let home = hub.root.join("home");
+    let old = home.join("old").display().to_string();
+    let new = home.join("new").display().to_string();
+    let obsolete = "Obsolete line.  ".repeat(200);
+    let initial = format!("{old}\n{obsolete}\nKeep.\n");
+    private(&mine, &initial);
+    let (review, err) = call(json!({"op":"guidance.review"}));
+    assert!(!err, "{review}");
+    let hash = digest(&review, &mine);
+    let proposal = |message: &str| {
+        json!({"op":"guidance.propose", "message":message,
+        "path":mine, "digest":hash, "edits":[{"old":old,"new":new},{"old":obsolete,"new":""}]})
+    };
+    let say = |text| reply(&fake, &hub, THREAD, text);
+    let posts = || {
+        fake.bot_messages(THREAD)
+            .into_iter()
+            .filter_map(|m| {
+                let text = m["content"].as_str()?;
+                text.starts_with("Guidance proposal")
+                    .then(|| text.to_string())
+            })
+            .collect::<Vec<_>>()
+    };
+    let invitation =
+        "지침 수정안: 중복 1건, 만료 0건, 오래된 항목 1건. 여기서 수정안을 보여드릴까요?";
+    let ask = |text: &str| json!({"op":"answer", "message":say("검토 결과는?"), "text":text});
+    assert!(call(proposal(&say("yes, show me"))).1);
+    assert!(!call(ask("지침 수정안: 중복 2건.")).1);
+    assert!(call(proposal(&say("응, 보여줘"))).1);
+    assert!(!call(ask(invitation)).1);
+    assert!(call(proposal(&say("yes"))).1);
+    assert!(call(proposal(&say("yes, show me"))).1);
+    assert!(!call(ask(invitation)).1);
+    assert!(call(proposal(&reply(&fake, &hub, CH, "yes, show me"))).1);
+    let id = fresh_id(&hub);
+    let mut msg = FakeDiscord::message(THREAD, id, OWNER, "yes, show me");
+    msg["message_reference"] = json!({"channel_id":THREAD,"message_id":"999"});
+    fake.say(msg);
+    hub.until(WAIT, || handed(&hub, id).then_some(()));
+    assert!(call(proposal(&format!("discord:{THREAD}/{id}"))).1);
+    assert_eq!(posts(), Vec::<String>::new());
+    for text in [
+        "내일 일정은 그대로야.\n여기서 지침 보여줘",
+        "네, 여기서 지침 보여줘.",
+        "응, 보여줘. 고마워.",
+    ] {
+        if text.starts_with("응") {
+            assert!(!call(ask(invitation)).1);
+        }
+        let request = say(text);
+        let before = posts().len();
+        let mut bad = proposal(&request);
+        bad["edits"][1]["new"] = json!("password=fixturevalue");
+        let (why, err) = call(bad);
+        assert!(
+            err && why.contains("edit 2:") && !why.contains("fixturevalue"),
+            "{why}"
+        );
+        assert_eq!(posts().len(), before);
+        let (answer, err) = call(proposal(&request));
+        assert!(!err, "{answer}");
+        let sent = posts();
+        let pieces = &sent[before..];
+        assert!(pieces.len() > 1);
+        assert!(pieces[0].contains("1. \"~/old\" -> \"~/new\""));
+        assert!(!pieces.concat().contains(home.to_str().unwrap()));
+        assert!(
+            pieces[..pieces.len() - 1]
+                .iter()
+                .all(|p| !p.contains("To approve") && !p.contains("approve guidance "))
+        );
+        assert!(pieces.last().unwrap().contains("To approve"));
+        assert_eq!(read(&mine), initial);
+    }
+    let sent = posts();
+    let command = sent.last().unwrap().lines().last().unwrap();
+    assert!(command.ends_with(" 1,2"));
+    assert!(call(apply(&say("yes"))).1);
+    assert_eq!(read(&mine), initial);
+    let (done, err) = call(apply(&say(command)));
+    assert!(!err, "{done}");
+    assert_eq!(read(&mine), format!("{new}\n\nKeep.\n"));
+    drop(b);
+    hub.stop();
+}
+
+#[test]
 fn rejected_writes_leave_the_exact_selection_available() {
     let (fake, mut hub, mine, more) = hub();
     let (mut b, meta) = lead_bridge(&hub);

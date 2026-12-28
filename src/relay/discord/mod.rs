@@ -1327,6 +1327,12 @@ impl Rest {
         let mut body = json!({ "content": text, "nonce": nonce });
         link_reply(&mut body, channel, reply_to, true);
         match self.create_with(channel, body, files).await {
+            Ok(created)
+                if super::guidance::exact(text)
+                    && created.body.get("content").and_then(Value::as_str) != Some(text) =>
+            {
+                PartOutcome::Uncertain("Discord did not confirm the exact guidance text".into())
+            }
             Ok(created) => PartOutcome::Posted {
                 id: created.id.to_string(),
                 linked: reply_to.is_some_and(|source| created.linked(channel, source)),

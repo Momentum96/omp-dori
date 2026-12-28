@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock, watch};
 
 use super::context::{self, Context};
-use super::intake::{AnswerLatency, LeadAnswer, Shared};
+use super::intake::{AnswerLatency, AnswerText, LeadAnswer, Shared};
 use super::review;
 use super::stop::{self, Aim, Refusal};
 use super::superkit::Command;
@@ -440,6 +440,7 @@ struct PostPolicy {
 /// values here and its calls go through [`super::AnyRelay`], so this is built once for every relay.
 pub(crate) struct Core<T: Runtime> {
     relay: Arc<dyn super::AnyRelay>,
+    guidance: Arc<super::guidance::Invitations>,
     /// A binding reset waits for this intake's last writer, including detached tasks.
     _intake: watch::Receiver<()>,
     /// [`Relay::NAME`].
@@ -504,6 +505,7 @@ impl<T: Runtime> Core<T> {
     pub(super) fn new<R: Relay>(relay: Arc<R>, parts: Parts<T>, shared: &Shared) -> Arc<Self> {
         Arc::new(Self {
             relay,
+            guidance: Arc::clone(&shared.guidance),
             _intake: shared.writer(),
             name: R::NAME,
             post: PostPolicy {
@@ -565,6 +567,7 @@ impl<T: Runtime> Core<T> {
         if let Some(step) = self.resume(row, &inbound, read_at).await? {
             return Ok(Break(step));
         }
+        self.guidance.received(&inbound);
         // Recognize direct examples too, so even an ineligible reset never becomes a model
         // request. Only the platform's own control text can authorize the command.
         let text = inbound
@@ -733,10 +736,17 @@ impl<T: Runtime> Core<T> {
             })
             .ok_or_else(|| format!("{tag} is not an owner message handed to Cataly"))?;
         // Masked before it is split, stored or compared, as an automatic answer is.
-        let masked = secrets::mask(&answer.text);
+        let masked = match &answer.text {
+            AnswerText::Plain(text) | AnswerText::Guidance { text, .. } => secrets::mask(text),
+        };
         let text: &str = &masked;
         let (parts, files) = self.answer_parts(answer, text)?;
-        let to = answer.to.as_deref().filter(|t| *t != room);
+        // A preview explicitly pins even the source room. A thread opened meanwhile
+        // must not silently acquire permission to display the edits.
+        let to = answer
+            .to
+            .as_deref()
+            .filter(|t| *t != room || matches!(answer.text, AnswerText::Guidance { .. }));
         let named = self.named_answer_room(answer);
         if h.answer == "dropped" {
             return Err(format!("{tag} was deleted: nothing posted"));
@@ -825,6 +835,30 @@ impl<T: Runtime> Core<T> {
         text: &str,
     ) -> Result<(Vec<super::text::SplitPart>, Option<String>), String> {
         let mut parts = self.relay.parts(text)?;
+        if let AnswerText::Guidance {
+            text: original,
+            parts: expected,
+        } = &answer.text
+        {
+            // Check the unbroken text above as well as each actual post. No masking,
+            // rendering or further split may change what the owner would approve.
+            let changed = "cannot show the exact guidance proposal on this relay";
+            if text != original {
+                return Err(changed.into());
+            }
+            if expected.len() > 1 {
+                parts.clear();
+                for piece in expected.iter() {
+                    if secrets::mask(piece) != piece.as_str() {
+                        return Err(changed.into());
+                    }
+                    parts.extend(self.relay.parts(piece)?);
+                }
+            }
+            if !parts.iter().map(|p| &p.text).eq(expected.iter()) {
+                return Err(changed.into());
+            }
+        }
         let files = (!answer.files.is_empty()).then(|| {
             parts.push(
                 secrets::mask(&crate::lanes::attach::caption(&answer.files))
@@ -1098,12 +1132,44 @@ impl<T: Runtime> Core<T> {
         };
         let units = super::text::utf16_len(&footer);
         for turn in parts.chunk_by_mut(|a, b| a.turn == b.turn) {
+            // The approval line stays last, including on recovery from the outbox.
+            if turn
+                .first()
+                .is_some_and(|p| super::guidance::exact(&p.text))
+            {
+                continue;
+            }
             // File captions are separate posts. Never split a stored part or add a nonce.
             if let Some(last) = turn.iter_mut().rfind(|p| p.files.is_none())
                 && last.state == "pending"
                 && super::text::utf16_len(&last.text) + units <= super::text::DISCORD_LIMIT
             {
                 last.text.push_str(&footer);
+            }
+        }
+    }
+
+    /// Resume the same delivery after a temporary lookup failure without moving
+    /// a destination already used or pinned by the caller.
+    async fn delivery_target(
+        &self,
+        h: &HandoffRow,
+        parts: &[PartRow],
+        delivery: &mut Delivery,
+    ) -> Option<Target> {
+        if let Some(saved) = delivery.target.take() {
+            return Some(saved);
+        }
+        match self.target(h, parts).await {
+            Ok(target) => Some(target),
+            Err(why) => {
+                if !std::mem::replace(&mut delivery.stuck, true) {
+                    log::warn(
+                        "where the answer goes is not known yet; retrying",
+                        &[("message", &h.message), ("reason", &why)],
+                    );
+                }
+                None
             }
         }
     }
@@ -1120,20 +1186,8 @@ impl<T: Runtime> Core<T> {
         if !parts.iter().any(|p| p.state == "pending") {
             return Ok(true);
         }
-        let target = match delivery.target.take() {
-            Some(target) => target,
-            None => match self.target(h, &parts).await {
-                Ok(target) => target,
-                Err(why) => {
-                    if !std::mem::replace(&mut delivery.stuck, true) {
-                        log::warn(
-                            "where the answer goes is not known yet; retrying",
-                            &[("message", &h.message), ("reason", &why)],
-                        );
-                    }
-                    return Ok(false);
-                }
-            },
+        let Some(target) = self.delivery_target(h, &parts, delivery).await else {
+            return Ok(false);
         };
         let target = delivery.target.insert(target);
         let mut in_doubt = unresolved(&parts);
@@ -1153,7 +1207,9 @@ impl<T: Runtime> Core<T> {
                     if let Some(change) = moved.as_mut().filter(|m| m.first == part.idx) {
                         change.linked = Some(linked);
                     }
-                    self.record_posted_part(h, source, part, id, linked).await?;
+                    let room = target.room.as_deref().unwrap_or(&h.room);
+                    self.record_posted_part(h, source, part, id, linked, (room, parts.len()))
+                        .await?;
                     if part.idx == 0
                         && let Some(at) = delivery.stored.take()
                     {
@@ -3240,7 +3296,10 @@ impl<T: Runtime> Core<T> {
     /// Repeating a Slack request's channel in `room` is not a destination override. The answer
     /// still belongs to the request's thread; an actual override was rejected at intake.
     fn named_answer_room<'a>(&self, answer: &'a LeadAnswer) -> Option<&'a str> {
-        answer.to.as_deref().filter(|_| self.name != "slack")
+        answer
+            .to
+            .as_deref()
+            .filter(|_| self.name != "slack" || matches!(answer.text, AnswerText::Guidance { .. }))
     }
 
     /// A replacement final settles with its last confirmation, including on a later retry.
@@ -3682,7 +3741,15 @@ impl<T: Runtime> Core<T> {
         part: &PartRow,
         remote: String,
         linked: bool,
+        (room, count): (&str, usize),
     ) -> Result<(), String> {
+        let invitation = (h.target == inbox::LEAD
+            && count == 1
+            && part.turn == 0
+            && part.files.is_none()
+            && !part.uncertain
+            && super::guidance::invitation(&part.text))
+        .then(|| remote.clone());
         self.store
             .relay(RelayWrite::PartDone {
                 relay: self.name.into(),
@@ -3694,6 +3761,7 @@ impl<T: Runtime> Core<T> {
             })
             .await
             .map_err(|e| e.to_string())?;
+        self.guidance.posted(room, invitation, now_ms());
         Ok(())
     }
 

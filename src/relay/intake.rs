@@ -111,6 +111,7 @@ impl AnswerLatency {
 #[derive(Default)]
 pub(crate) struct Shared {
     health: Mutex<Health>,
+    pub(crate) guidance: Arc<super::guidance::Invitations>,
     /// Restarts intake (after a reset or a release).
     pub(crate) kick: Notify,
     /// Only reset and the admission of a new attempt contend for this gate.
@@ -135,12 +136,18 @@ pub(crate) struct Shared {
     pub(crate) tries: Arc<RwLock<()>>,
 }
 
+/// Only the hub can supply a pre-cut preview. It shares the outbox with ordinary answers.
+pub(crate) enum AnswerText {
+    Plain(String),
+    Guidance { text: String, parts: Arc<[String]> },
+}
+
 /// An answer the lead gave with its tool's `answer` operation, waiting for the relay's round.
 pub(crate) struct LeadAnswer {
     id: u64,
     pub(crate) room: String,
     pub(crate) message: String,
-    pub(crate) text: String,
+    pub(crate) text: AnswerText,
     /// Another room to post in, such as a thread the lead opened.
     pub(crate) to: Option<String>,
     /// Checked files posted after the text (canonical paths).
@@ -198,6 +205,7 @@ impl Shared {
             })
             .await
             .map_err(|e| e.to_string())?;
+        self.guidance.clear();
         // A stopped intake, including one that failed while draining, needs a fresh wake.
         self.kick.notify_one();
         Ok(())
@@ -226,7 +234,7 @@ impl Shared {
         &self,
         room: &str,
         message: &str,
-        text: &str,
+        text: AnswerText,
         to: Option<&str>,
         files: Vec<String>,
         restart_result: bool,
@@ -242,7 +250,7 @@ impl Shared {
             id,
             room: room.into(),
             message: message.into(),
-            text: text.into(),
+            text,
             to: to.map(str::to_string),
             files,
             restart_result,
