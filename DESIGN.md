@@ -659,15 +659,20 @@ inviting the bot.
 - `guidance.review` returns the fixed review procedure (`assets/guidance-review.md`) and the digests of
   `[cataly] instructions` and `guidance_files`. A timer requests a review and counts only. On a
   fresh, explicit owner request to see the text here, `guidance.propose` validates and posts one numbered
-  list per file. Other sentences can accompany the request. A short “yes, show me” needs a confirmed
+  list per file. Complete, recognized asides can accompany the request. A short “yes, show me” needs a confirmed
   counts question about showing the edits here and must answer it next in the same room. An explicit
-  reply must name that post. The link is local to the relay and expires on reset, restart or after
+  reply must name that post. Starting another answer in that room retires an unanswered question,
+  even if the receipt is lost. The link is local to the relay and expires on reset, restart or after
   24 hours. Counts alone, an example or a bare “yes” never authorize display. Telegram and
   Slack also need the live relay's direct-text evidence: a stored citation can omit inline code.
-  The preview abbreviates the home directory as `~` without changing the replacements; private or
+  An external or unresolved Telegram reply cannot stand in for assent. A private topic cannot
+  authorize the parent DM. Telegram uses the same topic marker for incoming and returned messages.
+  Slack must echo the text and thread. The preview abbreviates the home directory as `~` and escapes
+  a literal tilde as `\u{7e}` without changing the replacements; private or
   masked text is refused by item number. A long edit can span posts. All parts use one outbox
   source and one destination (the request's room, or its Slack reply thread). Only the last part
-  carries the approval line. Every part must be confirmed in order as shown for the code to work.
+  carries the approval line. Every part must be confirmed as shown, with strictly increasing
+  platform message IDs or timestamps, for the code to work.
   `guidance.apply` takes a citation only: an original owner message sent and admitted after the post
   in its actual room must say `approve guidance <code> <numbers>` and nothing else. A newer selection
   supersedes an earlier one. The hub applies those numbered items once, while the same configured

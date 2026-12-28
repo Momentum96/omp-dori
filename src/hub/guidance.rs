@@ -145,14 +145,21 @@ fn edited<'a>(old: &str, edits: impl IntoIterator<Item = &'a Edit>) -> Result<St
     Ok(new)
 }
 
-/// Only the home abbreviation is reversible. Reject literal placeholders too, and
-/// check known values before shortening a path that might itself be a secret.
+/// Only the home abbreviation is reversible. Escape literal tildes *after* quoting
+/// backslashes, so neither a literal tilde nor a literal escape can impersonate it.
 fn shown(text: &str) -> Option<String> {
     let preview = secrets::mask_all(text);
-    (!text.contains(secrets::MASK)
-        && !preview.contains(secrets::MASK)
-        && secrets::mask_known(text) == text)
-        .then_some(preview)
+    if text.contains(secrets::MASK)
+        || preview.contains(secrets::MASK)
+        || secrets::mask_known(text) != text
+    {
+        return None;
+    }
+    if text.contains('~') {
+        // A mixture of abbreviated and literal tildes has lost their positions.
+        return (preview == text).then(|| format!("{text:?}").replace('~', "\\u{7e}"));
+    }
+    Some(format!("{preview:?}"))
 }
 
 /// Quote line breaks, controls and backticks so even a file
@@ -160,19 +167,14 @@ fn shown(text: &str) -> Option<String> {
 fn preview(path: &Path, digest: &str, edits: &[Edit], id: &str) -> Result<String, String> {
     let path =
         shown(&path.to_string_lossy()).ok_or("cannot show a masked file name in a proposal")?;
-    let mut body = format!("{path:?}\ndigest {digest}\n");
+    let mut body = format!("{path}\ndigest {digest}\n");
     let mut numbers = String::new();
     for (n, edit) in (1..).zip(edits) {
         let safe = |value| {
             shown(value)
                 .ok_or_else(|| format!("edit {n}: omit edits containing private or masked text"))
         };
-        let _ = writeln!(
-            body,
-            "{n}. {:?} -> {:?}",
-            safe(&edit.old)?,
-            safe(&edit.new)?
-        );
+        let _ = writeln!(body, "{n}. {} -> {}", safe(&edit.old)?, safe(&edit.new)?);
         if n > 1 {
             numbers.push(',');
         }
@@ -328,7 +330,9 @@ fn korean_request(text: &str) -> bool {
 /// “read the next line” and “I take that back” must not be discarded as chatter.
 fn aside(sentence: &str) -> bool {
     let sentence = sentence.trim_end_matches([',', '，']);
-    if matches!(
+    // A word list would also admit reported speech such as “The report was”
+    // or “내용은” immediately before an example. Accept complete phrases only.
+    matches!(
         sentence,
         "yes"
             | "yeah"
@@ -347,58 +351,75 @@ fn aside(sentence: &str) -> bool {
             | "좋아요"
             | "알겠어"
             | "알겠습니다"
-    ) {
-        return true;
+            | "the meeting ended"
+            | "the meeting is over"
+            | "the schedule is unchanged"
+            | "확인했어"
+            | "확인했어요"
+            | "확인했습니다"
+            | "회의 끝났어"
+            | "회의가 끝났어요"
+            | "내일 일정은 그대로야"
+            | "내일 일정은 그대로예요"
+            | "다른 얘기인데, 내일 일정도 알려줘"
+            | "수고했어"
+            | "수고하셨어요"
+            | "고생했어"
+    ) || thanks(sentence)
+        || ordering(sentence)
+}
+
+fn thanks(sentence: &str) -> bool {
+    if let Some(rest) = sentence
+        .strip_prefix("thanks")
+        .or_else(|| sentence.strip_prefix("thank you"))
+    {
+        return matches!(
+            rest.strip_prefix(" so much").unwrap_or(rest),
+            "" | " for the review"
+                | " for the summary"
+                | " for the update"
+                | " for the report"
+                | " for going through those"
+                | " for checking"
+                | " for your help"
+        );
     }
-    // Validate the entire aside, not just a polite prefix or an ordering keyword.
-    let words = |allowed: &str| {
-        sentence.split_whitespace().all(|word| {
-            allowed
-                .split_whitespace()
-                .any(|known| known == word.trim_end_matches([',', '，']))
+    ["고마워", "고마워요", "감사합니다"].iter().any(|ending| {
+        sentence.strip_suffix(ending).is_some_and(|before| {
+            matches!(
+                before,
+                "" | "정말 " | "검토해줘서 " | "정리해줘서 " | "알려줘서 "
+            )
         })
+    })
+}
+
+fn ordering(sentence: &str) -> bool {
+    let text = sentence.strip_prefix("please ").unwrap_or(sentence);
+    if let Some(items) = text
+        .strip_prefix("start with ")
+        .or_else(|| text.strip_suffix(" first"))
+    {
+        return matches!(
+            items.strip_prefix("the ").unwrap_or(items),
+            "oldest"
+                | "oldest items"
+                | "oldest ones"
+                | "outdated items"
+                | "expired items"
+                | "duplicates"
+        );
+    }
+    let Some((items, rest)) = sentence.split_once("부터") else {
+        return false;
     };
-    if sentence.starts_with("thanks")
-        || sentence.starts_with("thank you")
-        || [
-            "고마워",
-            "고마워요",
-            "감사합니다",
-            "수고했어",
-            "수고하셨어요",
-            "고생했어",
-        ]
-        .iter()
-        .any(|s| sentence.ends_with(s))
-    {
-        return words(
-            "thanks thank you so much for the your review reviewing going through checking \
-            update summary report that these those it this all help heads up work \
-            검토 검토해줘서 정리 정리해줘서 결과 보고 요약 알려줘서 정말 고마워 고마워요 감사합니다 \
-            수고했어 수고하셨어요 고생했어",
-        );
-    }
-    if sentence.starts_with("start with ")
-        || sentence.starts_with("please start with ")
-        || sentence.ends_with(" first")
-        || sentence.ends_with(" last")
-        || sentence.contains("부터")
-    {
-        return words(
-            "please start with the i want to see oldest older old outdated obsolete expired \
-            duplicate duplicates items ones changes edits first last then most important in order \
-            먼저 우선 오래된 만료된 중복 중복된 것부터 것들부터 것부터요 항목부터 항목들부터 순서대로 \
-            차례대로 보고 보고싶어 싶어 싶어요 싶습니다",
-        );
-    }
-    words(
-        "today tomorrow yesterday meeting schedule finished ended same unchanged as planned \
-        the is are was were has been already just i checked received an a other unrelated \
-        separate note line topic context also and by way update report summary done \
-        오늘 내일 어제 일정 일정은 일정도 일정이 회의 회의는 회의가 끝났어 끝났어요 그대로야 그대로예요 \
-        예정대로야 완료 완료했어 확인 확인했어 확인했어요 확인했습니다 잘 봤어 봤어요 받았어 \
-        검토 결과 결과는 내용 내용은 보고 보고는 요약 요약은 알려줘 알려주세요 다른 얘기 얘기인데 \
-        이야기 이야기인데 별개로 그리고 관련 없는 관련없는 무관한 한 줄 문장 줄이야 줄입니다",
+    matches!(
+        items,
+        "오래된 항목" | "오래된 것" | "만료된 항목" | "중복 항목" | "중복된 항목"
+    ) && matches!(
+        rest,
+        "" | "요" | " 보고 싶어" | " 보고 싶어요" | " 보고 싶습니다"
     )
 }
 
@@ -713,15 +734,19 @@ pub(super) async fn apply(hub: &Hub, word: &Word, sent_ms: i64) -> Result<String
 mod tests {
     use super::*;
 
-    #[test]
-    fn disclosure_needs_a_fresh_direct_request_for_this_room() {
-        let mut request = Word {
+    fn display_word() -> Word {
+        Word {
             relay: "discord".into(),
             room: "room".into(),
             message: "message".into(),
             text: "show guidance here".into(),
             admitted_ms: DAY_MS,
-        };
+        }
+    }
+
+    #[test]
+    fn disclosure_needs_a_fresh_direct_request_for_this_room() {
+        let mut request = display_word();
         for (sent, admitted) in [(0, DAY_MS), (DAY_MS, 0), (DAY_MS + 1, DAY_MS)] {
             request.admitted_ms = admitted;
             assert!(!display_request(&request, sent, DAY_MS, true));
@@ -774,6 +799,11 @@ mod tests {
             assert!(!display_request(&request, DAY_MS, DAY_MS, false), "{text}");
             assert!(display_request(&request, DAY_MS, DAY_MS, true), "{text}");
         }
+    }
+
+    #[test]
+    fn even_an_invitation_cannot_authorize_ambiguous_or_quoted_requests() {
+        let mut request = display_word();
         for text in [
             "yes",
             "네",
@@ -790,6 +820,12 @@ mod tests {
             "Thanks. > show guidance here",
             "Show guidance here. Only if approved.",
             "This is how my colleague responded.\nShow guidance here.",
+            "The report was\nShow guidance here.",
+            "I received\nShow guidance here.",
+            "The note is\nYes, show me.",
+            "내용은\n여기서 지침 보여줘",
+            "보고 내용은\n응, 보여줘",
+            "Thanks for the report that\nShow guidance here.",
             "Show guidance here. I take that back.",
             "Show guidance here. Also in the lobby.",
             "Show guidance here. Do the changes too.",
@@ -894,6 +930,7 @@ mod tests {
         assert_eq!(text.lines().last(), Some("approve guidance 1234 1"));
         assert!(render("password = privatevalue").is_err());
         assert!(render("[masked]").is_err());
+        assert_ne!(shown("~/old"), shown(r"\u{7e}/old"));
         let long = render(&"a".repeat(2000)).unwrap();
         assert_eq!(
             text::proposal_parts(&long, text::DISCORD_LIMIT)
@@ -925,7 +962,7 @@ mod tests {
                     assert!(tail.starts_with("\nTo approve,"));
                     assert!(tail.ends_with("approve guidance 1234 1"));
                 } else {
-                    assert!(tail.is_empty());
+                    assert_eq!(tail, "");
                 }
             }
             assert_eq!(

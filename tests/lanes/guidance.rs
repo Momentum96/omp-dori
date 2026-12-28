@@ -267,6 +267,11 @@ fn counts_link_only_the_next_display_assent_and_home_edits_stay_exact() {
     hub.until(WAIT, || handed(&hub, id).then_some(()));
     assert!(call(proposal(&format!("discord:{THREAD}/{id}"))).1);
     assert_eq!(posts(), Vec::<String>::new());
+    let mut literal = proposal(&say("show guidance here"));
+    literal["edits"] = json!([{"old":old,"new":"~/old"}]);
+    let (answer, err) = call(literal);
+    assert!(!err, "{answer}");
+    assert!(posts().concat().contains(r#"1. "~/old" -> "\u{7e}/old""#));
     for text in [
         "내일 일정은 그대로야.\n여기서 지침 보여줘",
         "네, 여기서 지침 보여줘.",

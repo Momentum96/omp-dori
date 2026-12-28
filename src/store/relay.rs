@@ -2122,7 +2122,7 @@ impl Reads {
         };
         let mut statement = self.0.prepare(
             "SELECT idx, text, state = 'confirmed' AND uncertain = 0 AND destination IS ?6 \
-                    AND remote IS NOT NULL AND files IS NULL \
+                    AND remote IS NOT NULL AND files IS NULL, remote \
              FROM outbox_parts WHERE relay = ?1 AND room = ?2 AND turn = 0 AND source = (\
                 SELECT source FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
                 AND (source = ?3 OR source BETWEEN ?3 || '~' AND ?3 || '~~') \
@@ -2136,6 +2136,7 @@ impl Reads {
             last,
             destination
         ])?;
+        let mut previous = 0;
         for (idx, expected) in (0_i64..).zip(parts) {
             let Some(row) = rows.next()? else {
                 return Ok(false);
@@ -2146,6 +2147,20 @@ impl Reads {
             {
                 return Ok(false);
             }
+            // Local indices cannot prove that each post got its own receipt in
+            // this order. Compare Slack timestamps at their full precision.
+            let remote = row.get_ref(3)?.as_str()?;
+            let position = match relay {
+                "slack" => crate::relay::slack::ts_seq(remote).and_then(|n| u64::try_from(n).ok()),
+                "discord" | "telegram" if remote.bytes().all(|b| b.is_ascii_digit()) => {
+                    remote.parse::<u64>().ok()
+                }
+                _ => None,
+            };
+            let Some(next) = position.filter(|n| *n > previous) else {
+                return Ok(false);
+            };
+            previous = next;
         }
         Ok(rows.next()?.is_none())
     }
@@ -2647,7 +2662,8 @@ mod tests {
         };
         let add = |source: &str, idx: i64, text: &str| {
             reads.0.execute("INSERT INTO outbox_parts (relay,room,source,idx,text,nonce,destination,state,remote,created_ms,updated_ms) \
-                VALUES ('slack','channel',?1,?2,?3,'nonce','thread','confirmed','id',1,1)", params![source,idx,text]).unwrap();
+                VALUES ('slack','channel',?1,?2,?3,'nonce','thread','confirmed',?4,1,1)",
+                params![source,idx,text,format!("123.00000{}",idx + 1)]).unwrap();
         };
         add("12", 0, "first");
         add("12~abcd", 1, "last with code");
@@ -2662,6 +2678,9 @@ mod tests {
             "state='pending'",
             "state='dropped'",
             "remote=NULL",
+            "remote='123.000002'",
+            "remote='123.000003'",
+            "remote='invalid'",
             "turn=1",
             "idx=3",
         ] {
@@ -2677,6 +2696,30 @@ mod tests {
             reads
                 .0
                 .execute_batch("ROLLBACK TO damaged; RELEASE damaged")
+                .unwrap();
+        }
+        for relay in ["discord", "telegram"] {
+            reads.0.execute_batch("SAVEPOINT numeric").unwrap();
+            reads
+                .0
+                .execute("UPDATE outbox_parts SET relay=?1, remote=9+idx", [relay])
+                .unwrap();
+            let ordered = || {
+                reads
+                    .guidance_confirmed(relay, "channel", "12", "thread", &pieces)
+                    .unwrap()
+            };
+            assert!(ordered());
+            for first in ["10", "11"] {
+                reads
+                    .0
+                    .execute("UPDATE outbox_parts SET remote=?1 WHERE idx=0", [first])
+                    .unwrap();
+                assert!(!ordered(), "{relay} {first}");
+            }
+            reads
+                .0
+                .execute_batch("ROLLBACK TO numeric; RELEASE numeric")
                 .unwrap();
         }
         add("12~abcd", 2, "unreviewed");

@@ -414,13 +414,11 @@ impl Api {
             unfurl_links: false,
         };
         let mut v = self.post("chat.postMessage", body, Kind::Once).await?;
-        // Slack can confirm the post without echoing the entire message.
-        if super::guidance::exact(text)
-            && let Some(post) = v.get("message")
-            && (field(post, "text") != Some(text) || field(post, "thread_ts") != thread)
-        {
+        // A timestamp alone confirms an ordinary answer, but cannot prove what the
+        // owner saw or in which thread they could answer a guidance question.
+        if super::guidance::exact(text) && !guidance_echo(&v, channel, thread, text) {
             return Err(ApiError::unreadable(
-                "Slack returned different guidance text or thread",
+                "Slack did not confirm the exact guidance text and thread",
                 None,
                 Kind::Once,
             ));
@@ -434,6 +432,19 @@ impl Api {
             )),
         }
     }
+}
+
+fn guidance_echo(receipt: &Value, channel: &str, thread: Option<&str>, text: &str) -> bool {
+    let Some(post) = receipt.get("message") else {
+        return false;
+    };
+    field(post, "text") == Some(text)
+        && field(post, "ts") == field(receipt, "ts")
+        && post.get("channel").is_none_or(|id| id == channel)
+        && match thread {
+            Some(root) => field(post, "thread_ts") == Some(root),
+            None => post.get("thread_ts").is_none(),
+        }
 }
 
 /// Records a thread the account posted in (SLACK req. 40): its room's position starts at the post;
@@ -2367,6 +2378,25 @@ mod tests {
                 ..ApiError::refused(why)
             };
             assert!(!retry_catch_up(&error), "{error}");
+        }
+    }
+
+    #[test]
+    fn guidance_requires_the_requested_text_and_thread_in_the_same_receipt() {
+        let echoed = |v: &Value| guidance_echo(v, "C1", Some("1.0"), "proposal");
+        let receipt =
+            json!({"ts":"2.0","message":{"ts":"2.0","thread_ts":"1.0","text":"proposal"}});
+        assert!(echoed(&receipt));
+        assert!(!echoed(&json!({"ts":"2.0"})));
+        for (key, value) in [
+            ("ts", "3.0"),
+            ("text", "changed"),
+            ("thread_ts", "4.0"),
+            ("channel", "C2"),
+        ] {
+            let mut wrong = receipt.clone();
+            wrong["message"][key] = json!(value);
+            assert!(!echoed(&wrong), "{key}");
         }
     }
 

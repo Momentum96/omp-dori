@@ -1002,6 +1002,9 @@ impl<T: Runtime> Core<T> {
                 .relay(state(true))
                 .await
                 .map_err(|e| e.to_string())?;
+            // The next words may answer this post, even if its receipt is lost.
+            // Retire an unanswered counts question before the platform can show it.
+            self.guidance.posted(room, None, now_ms());
             let posting = Instant::now();
             let outcome = self.send(room, reply_to, part).await;
             if matches!(outcome, PartOutcome::Posted { .. }) {
@@ -2319,6 +2322,7 @@ impl<T: Runtime> Core<T> {
         };
         let Some(first) = parts.first() else { return };
         let nonce = self.relay.nonce(room, &format!("{message}~{command}"), 0);
+        self.guidance.posted(room, None, now_ms());
         match self
             .relay
             .post(room, Some(message), &first.text, &nonce)
@@ -2713,6 +2717,7 @@ impl<T: Runtime> Core<T> {
             ),
         };
         let nonce = self.relay.nonce(room, message, 9_999);
+        self.guidance.posted(room, None, now_ms());
         if let PartOutcome::Rejected(e) | PartOutcome::Closed(e) | PartOutcome::Uncertain(e) =
             self.relay.post(room, Some(message), &note, &nonce).await
         {
@@ -3761,7 +3766,9 @@ impl<T: Runtime> Core<T> {
             })
             .await
             .map_err(|e| e.to_string())?;
-        self.guidance.posted(room, invitation, now_ms());
+        if invitation.is_some() {
+            self.guidance.posted(room, invitation, now_ms());
+        }
         Ok(())
     }
 
@@ -3778,6 +3785,7 @@ impl<T: Runtime> Core<T> {
             return;
         };
         let nonce = self.relay.nonce(&h.room, &format!("{source}~moved"), 0);
+        self.guidance.posted(&h.room, None, now_ms());
         let outcome = self.relay.post(&h.room, None, &note, &nonce).await;
         if !matches!(outcome, PartOutcome::Posted { .. }) {
             log::warn(

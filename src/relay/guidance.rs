@@ -78,6 +78,9 @@ pub(crate) struct Invitations {
 const RECENT: usize = 200;
 
 impl Invitations {
+    // None starts a send (even a lost receipt can change the conversation).
+    // Only a confirmed question opens a new link; already answered questions
+    // remain usable for the other files in the same review.
     pub(super) fn posted(&self, room: &str, question: Option<String>, now: i64) {
         let mut open = self
             .questions
@@ -126,7 +129,8 @@ impl Invitations {
             if q.room != msg.room || q.reply.is_some() {
                 return true;
             }
-            // An explicit reply to something else can never be an implicit answer.
+            // Only the first admitted message can answer an open question. Even
+            // an ineligible participant or a reply to something else ends its context.
             let addressed = match &msg.reply_to {
                 Some(id) => id == &q.remote,
                 None => msg.plain && msg.data.is_empty(),
@@ -188,7 +192,7 @@ mod tests {
         for text in [
             question.replace("here", "elsewhere"),
             format!("> {question}"),
-            question.replace('1', "0").replace('2', "0"),
+            question.replace(['1', '2'], "0"),
             format!("{question} Or apply them?"),
             "2 guidance edits".to_string(),
         ] {
@@ -233,6 +237,12 @@ mod tests {
         msg.authenticated_owner = false;
         assert!(!received(&msg));
         msg.authenticated_owner = true;
+        open.received(&msg);
+        assert!(!open.invited("room", "m", 102));
+        open.posted("room", Some("posted".into()), 100);
+        open.posted("another", None, 101);
+        open.received(&msg);
+        assert!(open.invited("room", "m", 102));
         open.posted("room", Some("posted".into()), 100);
         open.posted("room", None, 101);
         open.received(&msg);

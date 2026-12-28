@@ -1160,15 +1160,13 @@ fn relay_delivered(hub: &TestHub, relay: &str, room: &str, message: &str) {
     });
 }
 
-#[test]
-fn guidance_checks_the_whole_proposal_in_the_slack_thread_and_telegram_topic() {
-    let tg = FakeTelegram::start();
-    let slack = FakeSlack::start();
-    let mut hub = relay_hub(Some(&tg), Some(&slack), "");
-    slack.use_current_clock();
-    let long = "obsolete & old. ".repeat(300);
-    let original = format!("{long}\nKeep.\n");
-    let path = hub.private_file("rules.md", &original);
+fn guidance_hub(
+    tg: &FakeTelegram,
+    slack: Option<&FakeSlack>,
+    original: &str,
+) -> (TestHub, PathBuf) {
+    let mut hub = relay_hub(Some(tg), slack, "");
+    let path = hub.private_file("rules.md", original);
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&config.replace(
         "[lead]\n",
@@ -1178,6 +1176,61 @@ fn guidance_checks_the_whole_proposal_in_the_slack_thread_and_telegram_topic() {
         ),
     ));
     hub.start();
+    (hub, path)
+}
+
+#[test]
+fn guidance_assent_cannot_cross_a_lost_intervening_answer() {
+    let tg = FakeTelegram::start();
+    let (mut hub, path) = guidance_hub(&tg, None, "Obsolete.\nKeep.\n");
+    ready(&hub, &["telegram"]);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let (review, err) = lead.tool(&json!({"op":"guidance.review"}));
+    assert!(!err, "{review}");
+    let digest = review.trim().rsplit_once("digest ").unwrap().1;
+    let say = |id: i64, text| {
+        lead_idle(&hub);
+        tg.push(
+            "message",
+            FakeTelegram::message(id, FakeTelegram::dm(), 7, text),
+        );
+        relay_delivered(&hub, "telegram", "7", &id.to_string());
+        format!("telegram:7/{id}")
+    };
+    let question = "Guidance edits: duplicates 1, expired 0, outdated 2. Show the edits here?";
+    for (id, lost) in [(200, true), (202, false)] {
+        let message = say(id, "request counts");
+        let answer = |text| json!({"op":"answer", "message":message, "text":text});
+        let (said, err) = lead.tool(&answer(question));
+        assert!(!err, "{said}");
+        if lost {
+            tg.script_send(502);
+            let (why, err) = lead.tool(&answer("Show the other notes?"));
+            assert!(err && why.contains("uncertain"), "{why}");
+        }
+        // Telegram timestamps are in seconds. Both replies must be provably later.
+        let second = || std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let sent = second();
+        hub.until(WAIT, || (second() > sent).then_some(()));
+        let before = tg.calls("sendMessage").len();
+        let (said, err) = lead.tool(&json!({
+            "op":"guidance.propose", "message":say(id + 1, "yes, show me"),
+            "path":path, "digest":digest, "edits":[{"old":"Obsolete.", "new":""}]
+        }));
+        assert_eq!(err, lost, "{said}");
+        assert_eq!(tg.calls("sendMessage").len(), before + usize::from(!lost));
+    }
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn guidance_checks_the_whole_proposal_in_the_slack_thread_and_telegram_topic() {
+    let tg = FakeTelegram::start();
+    let slack = FakeSlack::start();
+    slack.use_current_clock();
+    let long = "obsolete & old. ".repeat(300);
+    let original = format!("{long}\nKeep.\n");
+    let (mut hub, path) = guidance_hub(&tg, Some(&slack), &original);
     ready(&hub, &["slack", "telegram"]);
     let (mut lead, _) = support::LeadBridge::connect(&hub);
     let (review, err) = lead.tool(&json!({"op":"guidance.review"}));
@@ -1207,6 +1260,16 @@ fn guidance_checks_the_whole_proposal_in_the_slack_thread_and_telegram_topic() {
     let posted = |body: &Value| body["text"].as_str().unwrap().to_string();
     assert!(!posted(&posts[0].body).contains("approve guidance"));
     assert!(posted(&posts[1].body).contains("approve guidance"));
+
+    // A channel and timestamp still settle an ordinary answer, not a proposal.
+    let message = format!("slack:{GEN}/{ts}");
+    slack.omit_next_post_echo();
+    let (said, err) =
+        lead.tool(&json!({"op":"answer","message":message,"text":"ordinary follow-up"}));
+    assert!(!err, "{said}");
+    slack.omit_next_post_echo();
+    let (why, err) = lead.tool(&propose(message));
+    assert!(err && why.contains("uncertain"), "{why}");
 
     let topic = |id: i64, text: &str| {
         lead_idle(&hub);
@@ -1240,7 +1303,7 @@ fn guidance_checks_the_whole_proposal_in_the_slack_thread_and_telegram_topic() {
     // A valid-looking message ID alone cannot confirm a modified first part. The
     // suffix can still go out, but neither its code nor the previous one is live.
     let message = topic(102, request);
-    tg.script_receipt(json!({"message_id":55,"chat":FakeTelegram::forum(),"message_thread_id":5,"text":"changed"}));
+    tg.script_receipt(json!({"message_id":55,"chat":FakeTelegram::forum(),"is_topic_message":true,"message_thread_id":5,"text":"changed"}));
     let (why, err) = lead.tool(&propose(message));
     assert!(err && why.contains("uncertain"), "{why}");
     let posts = tg.calls("sendMessage");
