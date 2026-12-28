@@ -1342,6 +1342,23 @@ confirming it or specifying a change. The work session is told to wait for your 
 before doing more work or submitting again. Closing still waits for message delivery.
 Worktree preservation and checks before deleting an empty workspace apply even without proof.
 
+When failed checks return a submission and the work session then sits idle for 15 minutes, Cataly
+sends one urgent work alert asking whether to continue or close it. The session does not need an
+active goal. The wait starts when Cataly first sees the session idle after the failure. A new turn,
+background work, an open dialog or a message waiting to start a turn resets the wait. A hub restart
+preserves it. Cataly skips this alert while checks run or wait for your decision, after you choose
+**Continue**, or while the work session is held or closing.
+
+The alert follows `[work] owner_alerts`. By default it goes to the work session's Discord thread,
+then the original Discord room if there is no thread. Your home room gets it if there is neither or
+Discord refuses the post. The alert identifies the session by its key. It omits the submission
+note, commands, paths and check output.
+
+Each failed submission can trigger this alert once. Resubmitting cancels any pending alert for the
+previous submission. Cataly records the alert before posting it, so a crash between those steps can
+lose the alert. If a post to the thread or original room may have arrived, Cataly skips the home
+room and never repeats the post.
+
 No longer used: `[work] objection`, `post_kinds` and `post_raw`. `cataly config check` warns
 once for each; the hub ignores their values. A 0.2.10 file with `post_kinds = []` or
 `post_raw = false` kept work session text out of its threads; its warning says that reports and

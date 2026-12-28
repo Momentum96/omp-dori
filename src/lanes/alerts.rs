@@ -44,6 +44,13 @@ const TURN_FAILED_WORDS: (&str, &str) = (
     "모델 오류로 턴이 답 없이 끝났습니다. 그 턴에 받은 메시지에는 답하지 못했습니다. 같은 오류가 이어지면 다시 보내도 같은 결과일 수 있습니다.",
     "Its turn ended on a model error without an answer; the messages it took in were not answered. If the error repeats, sending them again may end the same way.",
 );
+/// Submitted work failed its checks and its session then sat idle. Told once, so a post that may
+/// have arrived is not repeated in the home room.
+pub(super) const REJECTED_IDLE: &str = "rejected idle";
+const REJECTED_IDLE_WORDS: (&str, &str) = (
+    "제출한 작업이 검사를 통과하지 못한 뒤 15분 이상 멈춰 있습니다. 작업을 계속할지 종료할지 Cataly에 알려 주세요.",
+    "The work session has been idle for at least 15 minutes after a failed check. Tell Cataly whether to continue or close it.",
+);
 
 /// What the owner reads for one alert, in each language.
 #[derive(Debug)]
@@ -135,6 +142,7 @@ fn said(key: &str, what: &str) -> Said {
         MODEL_UNCONFIRMED => MODEL_UNCONFIRMED_WORDS,
         COST_WARNING => COST_WARNING_WORDS,
         TURN_FAILED => TURN_FAILED_WORDS,
+        REJECTED_IDLE => REJECTED_IDLE_WORDS,
         // Short first line; the ways to go on follow on lines of their own, so a post that cuts
         // each line at 400 characters keeps them whatever the key.
         "cost cap reached" => (
@@ -322,8 +330,9 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Words and routes one alert. The home room gets it when the lane's room is unknown or its
-    /// post failed or may have failed. With owner alerts off, even urgent alerts go to the
-    /// lead's inbox unless no lead is configured. A sleeping lead still has an inbox.
+    /// post failed or, except for [`REJECTED_IDLE`], may have failed. With owner alerts off, even
+    /// urgent alerts go to the lead's inbox unless no lead is configured. A sleeping lead still
+    /// has an inbox.
     async fn raise(&self, key: &str, alert: Alert<'_>) {
         let config = self.cfg();
         let tell_owner = config.lanes.owner_alerts || (alert.urgent && config.lead.is_none());
@@ -361,7 +370,8 @@ impl<R: Runtime> Lanes<R> {
         });
     }
 
-    /// Posts an alert's words in the lane's room; true once Discord confirmed it.
+    /// Posts an alert's words in the lane's room; false when the home room should get them instead.
+    /// True once Discord confirmed the post, or when a [`REJECTED_IDLE`] post may have arrived.
     async fn post_alert(&self, key: &str, what: &str, words: &str) -> bool {
         let Ok((rec, _)) = self.load(key).await else {
             return false;
@@ -381,6 +391,13 @@ impl<R: Runtime> Lanes<R> {
         let seed = format!("alert:{key}:{what}:{}", now_ms());
         match self.env.threads.post(room, &text, &seed, &[]).await {
             Posted::Confirmed => true,
+            Posted::Uncertain(why) if what == REJECTED_IDLE => {
+                log::warn(
+                    "lane alert may not have reached the lane's room; it is not posted again",
+                    &[("lane", &key), ("room", &room), ("error", &why)],
+                );
+                true
+            }
             Posted::Rejected(why) | Posted::Uncertain(why) => {
                 log::warn(
                     "lane alert not posted in the lane's room; it goes to the home room",
@@ -831,6 +848,45 @@ mod tests {
             rig.lanes.alert("a-1", "start held", "why", true).await;
             assert_eq!(rig.posts().len(), 1);
             assert_eq!(rig.event().destinations, [HOME_DESTINATION]);
+        }
+    }
+
+    /// Unlike other alerts, a post that may have arrived is not repeated in the home room.
+    #[tokio::test]
+    async fn a_rejected_idle_notice_is_told_once_in_plain_words() {
+        const KO: &str = "[hub]\nlanguage = \"ko\"\n";
+        const SECRET: &str = "check output: token=fake-secret";
+        let origin = format!("discord:{ROOM}/100000000000000099");
+        let (ko, en) = ((KO, "15분"), (EN, "15 minutes"));
+        let (thread, start, origin) = (Some(THREAD), Some(ROOM), Some(origin.as_str()));
+        let posted = || Posted::Confirmed;
+        let failed = || Posted::Rejected("missing access".into());
+        let unsure = || Posted::Uncertain("timed out".into());
+        // Language, thread, origin, Discord's answer, the room posted in, told in the home room.
+        let cases = [
+            (ko, thread, origin, posted(), thread, false),
+            (en, None, origin, posted(), start, false),
+            (en, None, None, posted(), None, true),
+            (ko, thread, origin, failed(), thread, true),
+            (en, thread, origin, unsure(), thread, false),
+            (ko, None, origin, unsure(), start, false),
+        ];
+        for ((toml, duration), thread, origin, answer, room, home) in cases {
+            let case = format!("{thread:?} {origin:?} {answer:?}");
+            let (rig, _keep) = lane("alert-rejected", toml, thread, origin, answer).await;
+            rig.lanes.alert("a-1", REJECTED_IDLE, SECRET, true).await;
+            let event = rig.event();
+            assert!(event.text.starts_with("a-1: "), "{case}");
+            assert!(event.text.contains(duration), "{case}");
+            assert!(!event.text.contains("fake-secret"), "{case}");
+            let expected: Vec<_> = room
+                .map(|room| (room.to_string(), event.text.clone()))
+                .into_iter()
+                .collect();
+            assert_eq!(rig.posts(), expected, "{case}");
+            let destinations: &[&str] = if home { &[HOME_DESTINATION] } else { &[] };
+            assert_eq!(event.destinations, destinations, "{case}");
+            assert_eq!(event.body, None, "{case}");
         }
     }
 

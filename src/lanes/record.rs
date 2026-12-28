@@ -86,12 +86,12 @@ pub(crate) struct Watch {
     pub(super) on_failure: Option<Box<super::model::OnFailure>>,
 }
 
-/// A stretch a session sat settled idle with its goal active: one alert per stretch.
+/// An idle stretch tracked for an active goal or a returned submission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct GoalIdle {
     /// When the lane pass first saw it.
     pub(crate) since: i64,
-    /// Its alert went out.
+    /// Its alert was claimed or sent.
     pub(crate) told: bool,
 }
 

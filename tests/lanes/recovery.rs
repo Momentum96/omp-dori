@@ -1036,3 +1036,128 @@ fn delivery_doubt_status_counts_only_target_in_doubt_and_keeps_retained_reason()
     }
     hub.stop();
 }
+
+/// The current submission of `key` once its failed check returned it and the lane pass, which
+/// looks at least every minute, stored that its session sits idle.
+fn idle_after_failed_check(hub: &TestHub, key: &str) -> Value {
+    hub.until(Duration::from_secs(90), || {
+        let rec = record(hub, key);
+        let submission = stored_record(hub, key)["submissions"]
+            .as_array()?
+            .last()?
+            .clone();
+        (rec["state"] == "rejected"
+            && rec["agent"] == "idle"
+            && submission["rejected_idle"]["told"] == false)
+            .then_some(submission)
+    })
+}
+
+/// With the hub down, moves the start of the stored untold idle stretch back 15 minutes; returns
+/// the stretch as its notice must leave it.
+fn age_rejected_idle(hub: &TestHub, key: &str) -> Value {
+    let since: i64 = db(hub)
+        .query_row(
+            "UPDATE lanes SET record = json_set(record, '$.submissions[#-1].rejected_idle.since', \
+             json_extract(record, '$.submissions[#-1].rejected_idle.since') - 900000) \
+             WHERE key = ?1 AND json_extract(record, '$.submissions[#-1].rejected_idle.told') = 0 \
+             RETURNING json_extract(record, '$.submissions[#-1].rejected_idle.since')",
+            [key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    json!({ "since": since, "told": true })
+}
+
+/// Work a failed check returned, idle for 15 minutes with its goal complete, is told to the owner
+/// once: hub restarts neither reset the wait nor repeat the notice, and a new submission that
+/// fails gets its own.
+#[test]
+fn idle_work_after_a_failed_check_is_told_once_per_submission_across_restarts() {
+    let (mut hub, _) = lane_hub("");
+    let fake = owner_room(&hub);
+    let checks = json!({ "checks": [{ "kind": "command", "argv": ["false"] }] });
+    let submit = |hub: &TestHub, key: &str| {
+        lane(
+            hub,
+            "submit",
+            &json!({ "key": key, "evidence": "private-proof" }),
+        )
+        .unwrap()
+    };
+    let alerts = |hub: &TestHub| alerts_of(hub, "returned", "rejected idle");
+    let posts = || {
+        fake.bot_messages(CH)
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .filter(|text| text.contains("returned") && text.contains("15분"))
+            .inspect(|text| assert!(!text.contains("private-proof") && !text.contains("false")))
+            .count()
+    };
+    // Settled deliveries only: one cut off by the next stop could be posted again.
+    let told = |hub: &TestHub, times: i64| {
+        hub.until(WAIT, || {
+            let sent: i64 = db(hub)
+                .query_row(
+                    "SELECT COUNT(*) FROM event_deliveries d JOIN events e ON e.id = d.event_id \
+                     WHERE e.kind = 'work.alert' AND d.state = 'sent' \
+                     AND json_extract(e.fields, '$.lane') = 'returned' \
+                     AND json_extract(e.fields, '$.what') = 'rejected idle'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (sent == times).then_some(())
+        });
+    };
+    let stretch = |hub: &TestHub, key: &str| {
+        stored_record(hub, key)["submissions"][0]["rejected_idle"].clone()
+    };
+    start(&mut hub);
+    // The pass reads lanes in key order, so a change it makes to `witness` comes after its look
+    // at `returned`.
+    for key in ["returned", "witness"] {
+        open(&hub, key, &checks);
+        set_goal_in_a_turn(&hub, &record(&hub, key), "complete");
+        submit(&hub, key);
+    }
+    let first = idle_after_failed_check(&hub, "returned");
+    idle_after_failed_check(&hub, "witness");
+    hub.stop();
+    assert!(alerts(&hub).is_empty(), "told before 15 minutes");
+
+    let aged = age_rejected_idle(&hub, "returned");
+    start(&mut hub);
+    told(&hub, 1);
+    assert_eq!(posts(), 1);
+    assert!(alerts(&hub)[0].1, "urgent");
+    hub.stop();
+    assert_eq!(stretch(&hub, "returned"), aged);
+
+    start(&mut hub);
+    hub.until(WAIT, || {
+        hub.json(&["status", "--json"])["resumed"]
+            .is_object()
+            .then_some(())
+    });
+    assert_eq!(record(&hub, "returned")["live"], true);
+    // Only a pass during or after this turn changes the witness's stretch.
+    let before = idle_after_failed_check(&hub, "witness");
+    set_goal_in_a_turn(&hub, &record(&hub, "witness"), "complete");
+    hub.until(Duration::from_secs(90), || {
+        (stretch(&hub, "witness") != before["rejected_idle"]).then_some(())
+    });
+    assert_eq!(stretch(&hub, "returned"), aged);
+    assert_eq!(alerts(&hub).len(), 1, "told again after a restart");
+
+    submit(&hub, "returned");
+    let second = idle_after_failed_check(&hub, "returned");
+    assert_ne!(second["id"], first["id"]);
+    hub.stop();
+    assert_eq!(alerts(&hub).len(), 1, "the new wait began already over");
+    age_rejected_idle(&hub, "returned");
+    start(&mut hub);
+    told(&hub, 2);
+    hub.stop();
+    assert_eq!((alerts(&hub).len(), posts()), (2, 2));
+}

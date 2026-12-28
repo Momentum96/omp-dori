@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- When submitted work fails its checks and its session then sits idle for 15 minutes,
+  Cataly tells you through the usual work alerts so you can continue or close it. You
+  get at most one notice per submission, even if the hub restarts. Rolling back to 0.3.2
+  needs no migration. If that version rewrites the work record, the notice may repeat
+  after you upgrade again.
+
 ## 0.3.2 (2026-12-28)
 
 - When chat or a work session recovers, Cataly now checks whether OMP recorded

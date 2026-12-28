@@ -29,7 +29,7 @@ use crate::sys::{ErrorClass, now_ms};
 /// without either, such as a queued launch whose worker became ready.
 const BACKSTOP: Duration = Duration::from_mins(1);
 
-/// How long a session with an active goal may sit settled idle before the owner hears it stopped.
+/// How long an active goal or returned work may sit settled idle before the owner hears it stopped.
 const GOAL_IDLE_MS: i64 = 15 * 60 * 1000;
 
 /// Brief retries for a transient hold or event write failure during lane recovery.
@@ -643,8 +643,57 @@ impl<R: Runtime> Lanes<R> {
             self.dialogs(rec, &snap.dialogs).await;
         }
         self.check_answers(rec, &snap).await;
-        if matches!(rec.state, State::Running | State::Rejected) {
+        if rec.state == State::Rejected {
+            self.rejected_idle(&rec.key).await;
+        } else if rec.state == State::Running {
             self.goal_idle(rec, &session).await;
+        }
+    }
+
+    /// A failed check can leave a session idle even without an active goal. Reload under the
+    /// lane turn: a resubmission or close may have overtaken the sweep. A busy lane can wait
+    /// until the next pass. Only the current submission owns the notice, even across restarts.
+    async fn rejected_idle(&self, key: &str) {
+        let Ok(_turn) = super::turn_lock(&self.turns, key).try_lock_owned() else {
+            return;
+        };
+        let Ok((mut rec, rev)) = self.load(key).await else {
+            return;
+        };
+        if rec.lost.is_some() || rec.intent.is_some() {
+            return;
+        }
+        let Some(stored) = rec.rejected_idle() else {
+            return;
+        };
+        if stored.is_some_and(|s| s.told) {
+            return;
+        }
+        let Some(session) = self.session(key) else {
+            return;
+        };
+        let clear = self.undelivered(key).await == 0;
+        let snap = session.snapshot();
+        let idle = clear && snap.settled_idle() && snap.dialogs.is_empty();
+        let (next, alert) = goal_idle_step(*stored, idle, snap.turn_ended_ms, now_ms());
+        if *stored == next {
+            return;
+        }
+        // Reserve before posting: a crash or lost acknowledgement must not repeat the notice.
+        *stored = next;
+        if let Err(e) = self.save(&rec, Some(rev), None).await {
+            log::warn(
+                "rejected work idle state not saved",
+                &[("lane", &key), ("error", &e)],
+            );
+        } else if alert {
+            self.alert(
+                key,
+                super::alerts::REJECTED_IDLE,
+                "work idle for at least 15 minutes after failed checks",
+                true,
+            )
+            .await;
         }
     }
 
