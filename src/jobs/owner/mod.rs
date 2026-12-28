@@ -307,28 +307,31 @@ pub(super) async fn tick(
     // A reload may have changed the interval while the tick ran. Use the current job, as
     // the scheduler does for command jobs; removed or no-longer-periodic jobs need no update.
     let next_due = scheduled_ms.and_then(|scheduled| {
-        ctx.config()
-            .jobs
-            .get(&job.name)
-            .and_then(|current| current.trigger.every())
-            .map(|every| {
-                (
-                    job.name.clone(),
-                    super::schedule::probe_next(scheduled, at, every),
-                )
-            })
+        let config = ctx.config();
+        let current = if job.name == crate::config::owner::DEFAULT_PR {
+            job
+        } else {
+            config.jobs.get(&job.name)?
+        };
+        let next = super::schedule::probe_next(scheduled, at, current.trigger.every()?);
+        Some((job.name.clone(), next))
     });
+    let mut state = Apply {
+        events,
+        next_due,
+        ..Apply::default()
+    };
+    // Only explicit PR follows can change during the tick. GitHub discovery
+    // creates and retires its own follows in this same commit.
+    if matches!(owner, Owner::Pr(_)) {
+        state.pr_follows = memory.take_condition(pr::FOLLOW);
+        state.pr_links = memory.take_condition(pr::LINK);
+        state.pr_destinations = job.destinations.len();
+    }
+    state.memory = memory.into_writes();
     #[cfg(test)]
     crate::sys::fault::point("before_owner_commit");
-    let records = ctx
-        .stream
-        .apply(Apply {
-            events,
-            next_due,
-            memory: memory.into_writes(),
-            ..Apply::default()
-        })
-        .await?;
+    let records = ctx.stream.apply(state).await?;
     #[cfg(test)]
     crate::sys::fault::point("after_owner_commit");
     Ok(records)

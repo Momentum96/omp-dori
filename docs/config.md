@@ -1265,11 +1265,11 @@ Defaults for work sessions that Cataly opens and the rules they run under.
 | `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false` and `[cataly]` configured, alerts go only to Cataly, even when stopped or set not to start (`autostart = false`). An urgent alert can wake a sleeping Cataly. If Cataly does not start, the alert stays queued and you get no direct notice. Without `[cataly]`, urgent alerts still reach you. Alerts use your `[hub] language`. |
 | `eval` | string | `"omp"` | `omp`, `on`, `ask`, `deny` | Browser and computer use in work sessions. `omp`: inherit OMP. `on`: enable both kernels with OMP approvals. `ask`: every cell needs your approval, never Cataly's. `deny`: hidden and refused. Look-only work always denies. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
-Cataly can open a work session with a `request` or use `origin` or `thread_from` to pass on
-your verified message. This includes a message handed directly to a Discord work thread:
-you don't need to repeat it in the main room. The request describes the work; it doesn't
-authorize a separate owner action. On the command line, supply `request` text or an absolute
-`request_file` path, not both. The work session reports through `cataly_work`.
+For a whole task, Cataly can pass on your verified message with `origin` or `thread_from` and
+add its own context in `note`. That keeps your order and limits together, even when you wrote
+in another Discord work thread. A separate assignment uses `request` or an absolute
+`request_file` path instead of copying your message. Neither a brief nor a report authorizes
+a separate owner action. The work session reports through `cataly_work`.
 
 A work session gets 60 seconds per start attempt. After 15 seconds Cataly reports that the
 session is still starting. A timeout alone does not put the work on hold. Once OMP's exit is
@@ -1311,8 +1311,12 @@ catch-all pattern there can make new work look like a cache.
 A work session's report is text with optional attachments, posted immediately. Its thread post keeps
 the report's line breaks and blank lines, with home folder paths as `~`, other local paths removed and
 secret-shaped text masked; a report whose secret-shaped text spans a line break posts on one line.
-It may name who needs to
-reply (`needs: owner` or `needs: cataly`). When a turn ends without a report, the hub posts what the work session last
+Ordinary progress waits for Cataly's next turn. A report can ask for action (`needs: cataly`)
+or your decision (`needs: owner`). If a headless session pauses its own goal after only quiet
+reports in that turn, the hub privately points Cataly to the last report once. This includes
+work resumed after a failed check or a model change at turn end. The notice doesn't resume
+the goal, repeat the thread post or override a hold, a terminal pause or a wait you requested.
+When a turn ends without a report, the hub posts what the work session last
 said in that turn to its thread, once; home folder paths show as `~` and secret-shaped text is
 masked, as in the hub's other posts. A turn that made a report posts only the report. With
 `[cataly] work_threads = "cataly"` neither posts: each wakes Cataly, and the report's state is
@@ -2183,6 +2187,11 @@ Events: `github.pr` (`repo`, `number`, `title`, `state`, `author`, `url`),
 Follows the PRs you ask Cataly to follow: new feedback from someone else, newly failed checks,
 pushes, merge, close and reopen. Keys: `gh`, `login`, `bots`, `emails` as for `github`.
 
+Without a configured `pr` job, `pr.follow` uses the same follower on demand. It runs `gh` on
+the hub, needs no config edit and appears as `@pr` in `cataly pr list`. Existing follows survive
+restarts and stay with that follower if you later configure a job. Unfollow with `pr.unfollow`
+without a job name. No check runs when there are no outstanding follows.
+
 Cataly can follow a PR for a work session, with that session's key and optionally a thread
 (`discord:<thread>`, or `none`; by default the session's own thread, else the room it started
 from, as its alerts). While the session is open, the PR's urgent events (all but `pr.baseline`)
@@ -2193,6 +2202,13 @@ New feedback and failed checks go to the linked work session instead of the lead
 that run can take them. Otherwise the lead gets them. Merge and close still go to the
 lead. This doesn't change the job's destinations; `thread = "none"` turns off the
 thread post, not delivery to the work session.
+
+If the first read of a linked open PR finds failed checks, the work session or the lead
+gets one summary for that head, even if you changed the thread during the read. It doesn't
+replay old failures or trigger a conditional model switch. Unfollowing discards outstanding
+results for that follow. Following again after that starts with a fresh read.
+The session handling a merge still checks the current head's CI result directly. No news
+from a watch is not a pass.
 
 Each tick asks GitHub once (one `gh api graphql` call for all followed PRs) which open ones changed
 since they were last read: state, head, comments, reviews, review threads and the checks of the

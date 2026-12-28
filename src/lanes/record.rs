@@ -670,7 +670,7 @@ pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
 /// The goal objective set through OMP's goal feature (LANE req. 15g).
 pub(crate) fn objective(rec: &Record) -> String {
     format!(
-        "Lane {}: {}. Submit the work when it is complete.",
+        "Lane {} ({}). Complete the assigned request in order, including its authorized follow-through, then submit.",
         rec.key, rec.title
     )
 }

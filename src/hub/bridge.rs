@@ -92,7 +92,8 @@ fn lane_tool(name: &str) -> Value {
         "timeout_ms": 10_000,
         "op_timeout_ms": { "model": super::tool::TIMEOUT_MS, "models": super::tool::TIMEOUT_MS,
             "model.on_failure": super::tool::TIMEOUT_MS, "model.cancel": super::tool::TIMEOUT_MS },
-        "description": "Current session only. report(text, needs?, attach?) posts progress; submit(evidence?) runs requested checks. \
+        "description": "Current session only. report(text, needs?, attach?) posts progress; needs: cataly hands off the next action. \
+    submit(evidence?) runs requested checks. \
     worktree(path) registers a worktree you created. models(model?) lists choices and live/pending state. \
     model(model, message, immediate?) switches after this turn unless the owner explicitly asks to interrupt now. \
     model.on_failure(model, message, name?) switches once on a failed submitted command or linked PR check; model.cancel(message) disarms it.",

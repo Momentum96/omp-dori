@@ -31,6 +31,8 @@ const CURSOR: &str = "cursor";
 const ERROR: &str = "error";
 /// Failures in a row of one followed PR.
 const FAILURES: &str = "failures";
+/// State owned by one follow, not by the PR across separate follows.
+pub(crate) const FOLLOW_STATE: [&str; 3] = [CURSOR, ERROR, FAILURES];
 /// Memory subject caching the authenticated `gh` login.
 const OWN: &str = "_own";
 /// Until when a failed change probe stays off (memory condition of [`OWN`]).
@@ -72,6 +74,47 @@ pub(crate) struct Link {
     /// The start of the follow that made it. A link an earlier version left after its unfollow
     /// does not apply to a later follow.
     pub(crate) since: String,
+}
+
+impl Link {
+    pub(crate) fn for_pr(memory: &super::Memory, pr: &str) -> Option<Self> {
+        Self::for_follow(memory.get(pr, LINK), memory.get(pr, FOLLOW)?)
+    }
+
+    fn for_follow(value: Option<&str>, since: &str) -> Option<Self> {
+        let link: Self = serde_json::from_str(value?).ok()?;
+        (since == link.since).then_some(link)
+    }
+}
+
+/// Finalize an explicit follow's routing with the link in the writer's transaction.
+pub(crate) fn route(
+    event: &mut crate::store::NewEvent,
+    since: &str,
+    original: Option<&str>,
+    current: Option<&str>,
+    destinations: usize,
+) {
+    // Only a link belonging to this follow, at either end of the tick, merits a snapshot.
+    let unlinked = event.kind == EventKind::PrBaseline.name()
+        && Link::for_follow(original, since).is_none()
+        && Link::for_follow(current, since).is_none();
+    if original == current && !unlinked {
+        return;
+    }
+    // No run can claim a read across a relink. Keep the job's own destinations
+    // (build appends the thread after them), and let the lead take the notice.
+    event.destinations.truncate(destinations);
+    event.fields = event.fields.take().and_then(|json| {
+        let mut fields: serde_json::Map<String, Value> = serde_json::from_str(&json).ok()?;
+        for name in ["lane", "run_id", "thread", "failure_ticket"] {
+            fields.remove(name);
+        }
+        if unlinked {
+            fields.remove("ci_summary");
+        }
+        Some(Value::Object(fields).to_string())
+    });
 }
 
 /// How one pull request is visited this tick.
@@ -234,10 +277,10 @@ impl Who<'_> {
 /// One PR's answers, all read before anything changes.
 struct Read {
     pull: Value,
+    head: String,
     issue_comments: Vec<Value>,
     review_comments: Vec<Value>,
     reviews: Vec<Value>,
-    lane: Option<Record>,
     check_runs: Vec<Value>,
     statuses: Vec<Value>,
     commits: Option<Vec<Value>>,
@@ -270,13 +313,6 @@ async fn read(
     let base = format!("/repos/{repo}");
     let moved = cursor.is_none_or(|c| c.head != head);
     Ok(Read {
-        // Bind feedback and checks before reading either. A parked lane can
-        // reopen under the same key while GitHub is still answering.
-        lane: if cursor.is_some() {
-            linked_lane(gh.t, pr).await.map(|(_, rec)| rec)
-        } else {
-            None
-        },
         issue_comments: gh
             .list(&format!("{base}/issues/{n}/comments"), None)
             .await?,
@@ -299,6 +335,7 @@ async fn read(
         } else {
             None
         },
+        head,
         pull,
     })
 }
@@ -437,6 +474,9 @@ pub(super) async fn follow_one(
         return Ok(());
     }
     let (repo, number) = pr.split_once('#').ok_or("bad PR reference")?;
+    // Bind the run before the first request. A parked lane can reopen under
+    // the same key while GitHub is still answering.
+    let before = linked_lane(t, pr).await.map(|(_, rec)| rec);
     let client = Gh { t, program: gh };
     let pull = client.api(&format!("/repos/{repo}/pulls/{number}")).await?;
     let state = state_of(&pull);
@@ -447,19 +487,14 @@ pub(super) async fn follow_one(
         return Ok(());
     }
     let got = read(&client, pr, cursor.as_ref(), pull).await?;
-    let head = got
-        .pull
-        .pointer("/head/sha")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let head = got.head.as_str();
     let who = Who {
         login: who_login,
         own,
     };
     let mut next = Cursor {
         state: state.to_string(),
-        head: head.clone(),
+        head: head.into(),
         commits: cursor
             .as_ref()
             .map_or_else(Default::default, |c| c.commits.clone()),
@@ -472,7 +507,7 @@ pub(super) async fn follow_one(
     };
     let mut emits = Vec::new();
     let feedback = feedback(&got);
-    let failed = failed_checks(&got.check_runs, &got.statuses, &head, &mut next.checks);
+    let failed = failed_checks(&got.check_runs, &got.statuses, head, &mut next.checks);
     if let Some(commits) = &got.commits {
         next.commits = commits
             .iter()
@@ -484,14 +519,14 @@ pub(super) async fn follow_one(
         let push = got
             .commits
             .as_deref()
-            .and_then(|commits| pushed(pr, c, commits, &who, &head, &next.commits));
+            .and_then(|commits| pushed(pr, c, commits, &who, head, &next.commits));
         let change = moved(pr, &c.state, state, &got);
         if !emits.is_empty() || !failed.is_empty() || push.is_some() || change.is_some() {
             // Route using the still-open link, but match against the selection
             // from before the read. Delivery compares its ticket under the lane turn.
             let linked = linked_lane(t, pr).await;
-            let lane = linked.as_ref().and(got.lane.as_ref());
-            emits.extend(failed.iter().map(|check| check.event(pr, &head, lane)));
+            let lane = linked.as_ref().and(before.as_ref());
+            emits.extend(failed.iter().map(|check| check.event(pr, head, lane)));
             emits.extend(push);
             emits.extend(change);
             if let Some((link, rec)) = linked {
@@ -504,15 +539,29 @@ pub(super) async fn follow_one(
             .get("title")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        emits.push(
-            Emit::new(EventKind::PrBaseline, Severity::Info, false, pr)
-                .with("pr", pr)
-                .with("title", clean(title))
-                .with("state", state),
-        );
-        if let Some((link, rec)) = linked_lane(t, pr).await {
-            tell_lane(&mut emits, &link, &rec, Some(&rec));
+        let mut baseline = Emit::new(EventKind::PrBaseline, Severity::Info, false, pr)
+            .with("pr", pr)
+            .with("title", clean(title))
+            .with("state", state);
+        // The first link may still arrive before commit. Keep the candidate
+        // private: the event body would also go to the job's destinations.
+        if state == "open" && !failed.is_empty() {
+            let summary = format!(
+                "CI already has {} failed check(s) on {pr} at {}. Verify the current head.",
+                failed.len(),
+                clean(head)
+            );
+            baseline.values.push(("ci_summary", summary));
         }
+        if let Some((link, rec)) = linked_lane(t, pr).await {
+            tell_lane(
+                std::slice::from_mut(&mut baseline),
+                &link,
+                &rec,
+                before.as_ref(),
+            );
+        }
+        emits.push(baseline);
     }
     next.seen = feedback.into_iter().map(|(k, _, _)| k).collect();
     let value = serde_json::to_string(&next).map_err(|e| e.to_string())?;
@@ -677,11 +726,7 @@ pub(super) async fn follow_all(
 }
 
 async fn linked_lane(t: &Tick<'_>, pr: &str) -> Option<(Link, Record)> {
-    let raw = t.memory.get(pr, LINK)?;
-    let link: Link = serde_json::from_str(raw).ok()?;
-    if t.memory.get(pr, FOLLOW) != Some(link.since.as_str()) {
-        return None;
-    }
+    let link = Link::for_pr(&t.memory, pr)?;
     // A follow can be removed or relinked while the tick holds its memory snapshot.
     let (job, subject, dry) = (t.job.name.clone(), pr.to_string(), t.dry);
     let key = link.lane.clone();
@@ -697,7 +742,9 @@ async fn linked_lane(t: &Tick<'_>, pr: &str) -> Option<(Link, Record)> {
         })
         .await;
     let rec = match current {
-        Ok((Some(row), Some(active), Some(since))) if active == raw && since == link.since => {
+        Ok((Some(row), active, Some(since)))
+            if active.as_deref() == t.memory.get(pr, LINK) && since == link.since =>
+        {
             serde_json::from_str::<Record>(&row.record).ok()
         }
         Ok(_) => return None,

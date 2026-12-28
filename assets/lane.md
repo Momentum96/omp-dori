@@ -14,9 +14,9 @@ Only the owner's authenticated words authorize sensitive actions, and only for t
 
 ### Report and finish
 
-Use the `cataly_work` tool's `report` op for progress, results and blockers. Say what changed and what remains. Request replies only when needed. For other tasks or outside controls, set `needs: cataly` and put his original message reference in the report text.
+Use the `cataly_work` tool's `report` for progress. If Cataly must act or answer, set `needs: cataly` and say what's needed, citing the original request. Use `needs: owner` for a decision only he can make. Ordinary progress doesn't wake Cataly.
 
-Check uncertain effects before retrying, especially after restart, push, merge or deploy. Finish with `submit` including evidence and verification gaps. Fix failures from requested checks before resubmitting.
+Follow the assigned outcome through its authorized steps. For a PR that needs to pass CI, watch the current head's checks through completion, fix failures and verify the new head. Opening the PR isn't that result. Check uncertain effects before retrying. Finish with `submit` including evidence and verification gaps. Fix failed checks before resubmitting.
 
 ### Model and effort
 

@@ -48,11 +48,11 @@ const GOAL_SETTLE_STEP: Duration = Duration::from_millis(200);
 /// its own, so the answer waits for the next fresh snapshot (bounded by the rpc response time).
 /// A snapshot read at once could still be the stale one, and the end of the active stretch would
 /// then be missed for good.
-async fn idle_after_readback<S: Control>(session: &S) -> bool {
+async fn idle_after_readback<S: Control>(session: &S, event: u64) -> bool {
     let mut states = session.states();
     let fresh = tokio::time::timeout(
         crate::omp::rpc::RESPONSE_TIMEOUT,
-        states.wait_for(|s| s.fresh || s.stop.is_some()),
+        states.wait_for(|s| (s.last_event >= event && s.fresh) || s.stop.is_some()),
     )
     .await;
     matches!(fresh, Ok(Ok(s)) if s.status == Status::Idle)
@@ -78,6 +78,8 @@ struct Spoken {
     ended: i64,
     /// Whether the watch saw the running turn start; a turn it did not see is not followed.
     following: bool,
+    /// One observed terminal turn awaiting settlement, even if it spoke only through a report.
+    finished: Option<(i64, i64)>,
     /// The followed turn's last words so far.
     words: Option<(String, Option<crate::host::AssistantMessage>)>,
 }
@@ -88,6 +90,7 @@ impl Spoken {
             since,
             ended: since,
             following: false,
+            finished: None,
             words: None,
         }
     }
@@ -97,6 +100,7 @@ impl Spoken {
         let until = match event {
             SessionEvent::TurnStarted => {
                 self.following = true;
+                self.finished = None;
                 return None;
             }
             SessionEvent::Message {
@@ -110,13 +114,24 @@ impl Spoken {
                 return None;
             }
             SessionEvent::TurnFailed { .. } => {
+                self.following = false;
                 self.words = None;
                 return None;
             }
-            SessionEvent::TurnEnded { at_ms, .. } => {
+            SessionEvent::TurnEnded {
+                at_ms,
+                will_continue,
+                ..
+            } => {
                 self.ended = *at_ms;
+                if self.following && !will_continue {
+                    self.finished = Some((self.since, *at_ms));
+                }
                 *at_ms
             }
+            // A duplicate Quiet can reach the watch after the next turn has already
+            // reported. It must not move the report window past that receipt.
+            SessionEvent::Quiet if !self.following => return None,
             // Quiet without a turn end read in this turn ends it now.
             SessionEvent::Quiet if self.ended > self.since => self.ended,
             SessionEvent::Quiet => now_ms(),
@@ -924,6 +939,20 @@ impl<R: Runtime> Lanes<R> {
         let mut rechecks = crate::host::inbox::Rechecks::default();
         let mut spoken = Spoken::new(now_ms());
         loop {
+            // Drain events before deciding a finished turn, including any that arrive
+            // during the lookup. A new turn supersedes it; a model change does not.
+            if let Some(window) = spoken.finished
+                && events.is_empty()
+                && session.snapshot().settled_idle()
+            {
+                let handoff = self.paused_progress(&key, &session, window).await;
+                if events.is_empty() {
+                    spoken.finished = None;
+                    if let Some(event) = handoff {
+                        self.emit(event);
+                    }
+                }
+            }
             let got = tokio::select! {
                 got = events.recv() => match got {
                     // Just enqueue the owner's notice; don't rearm the lane's inbox beat.
@@ -978,9 +1007,12 @@ impl<R: Runtime> Lanes<R> {
                 beat.as_mut()
                     .reset(tokio::time::Instant::now() + CONFIRM_BEAT);
             }
-            let event = match got {
-                Some(Ok((_, e))) => e,
+            let (number, event) = match got {
+                Some(Ok(item)) => item,
                 None | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    if got.is_some() {
+                        spoken = Spoken::new(now_ms());
+                    }
                     if self.drive_model(&key, &session, &inbox, false).await {
                         self.flush_inbox(&key, &session, false).await;
                     }
@@ -1015,8 +1047,7 @@ impl<R: Runtime> Lanes<R> {
                 SessionEvent::TurnEnded { .. }
                 | SessionEvent::Quiet
                 | SessionEvent::Settled { .. } => {
-                    let idle = idle_after_readback(&*session).await;
-                    if idle {
+                    if idle_after_readback(&*session, number).await {
                         self.drive_model(&key, &session, &inbox, false).await;
                         self.keep_if(&key, |r| {
                             std::mem::replace(&mut r.watch.active_noticed, false)

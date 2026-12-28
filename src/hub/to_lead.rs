@@ -17,7 +17,7 @@ use crate::store::lead::LeadWrite;
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him. Configured dialog cancellations likewise go only to the
 /// owner: even an older urgent notice must not prompt the lead to try again.
-const TO_LEAD: [EventKind; 24] = [
+const TO_LEAD: [EventKind; 25] = [
     EventKind::LaneAlert,
     EventKind::ModelFallback,
     EventKind::ModelRestored,
@@ -31,6 +31,7 @@ const TO_LEAD: [EventKind; 24] = [
     EventKind::PhoneEnded,
     EventKind::PhoneIntake,
     EventKind::PromiseDue,
+    EventKind::PrBaseline,
     EventKind::PrFeedback,
     EventKind::PrCheckFailed,
     EventKind::PrMerged,
@@ -52,8 +53,20 @@ const DELIVER_RETRIES: [std::time::Duration; 3] = [
     std::time::Duration::from_secs(4),
 ];
 
-/// Of the candidates, only lane alerts depend on who was told and who runs the thread.
+/// This detail is for the responsible session, not the job's public destinations.
+fn initial_ci(e: &EventRecord) -> Option<String> {
+    if e.kind == EventKind::PrBaseline.name() {
+        field(e.fields.as_deref(), "ci_summary")
+    } else {
+        None
+    }
+}
+
+/// A baseline stays quiet unless a linked run needs its initial CI snapshot.
 fn routed(e: &EventRecord, cataly_threads: bool) -> bool {
+    if e.kind == EventKind::PrBaseline.name() {
+        return initial_ci(e).is_some();
+    }
     e.kind != EventKind::LaneAlert.name()
         || cataly_threads
         || field(e.fields.as_deref(), "to").as_deref() == Some("lead")
@@ -63,7 +76,7 @@ fn routed(e: &EventRecord, cataly_threads: bool) -> bool {
 /// can release it, and a session that just left a hand-off unconfirmed should get no further prompt
 /// on its own account; the notice goes out with the lead's next wake.
 fn wakes_lead(e: &EventRecord) -> bool {
-    e.urgent && e.kind != EventKind::RelayHeld.name()
+    (e.urgent && e.kind != EventKind::RelayHeld.name()) || e.kind == EventKind::PrBaseline.name()
 }
 
 /// Only command watches and actionable PR changes can belong to a work session.
@@ -79,6 +92,7 @@ fn job_route(e: &EventRecord) -> JobRoute<'_> {
     if [
         EventKind::StreamLine,
         EventKind::StreamEnded,
+        EventKind::PrBaseline,
         EventKind::PrFeedback,
         EventKind::PrCheckFailed,
     ]
@@ -310,7 +324,8 @@ fn text_of(e: &EventRecord, executable: &std::path::Path, files: Option<&ReportF
     if e.kind == EventKind::PromiseDue.name() {
         promise_reply(&mut text, e.fields.as_deref());
     }
-    let body = proof.as_deref().or(e.body.as_deref());
+    let detail = proof.or_else(|| initial_ci(e));
+    let body = detail.as_deref().or(e.body.as_deref());
     if let Some(body) = body.filter(|b| !b.trim().is_empty()) {
         if body.len() <= BODY_INLINE && e.kind != EventKind::StreamLine.name() {
             text.push('\n');

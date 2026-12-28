@@ -372,7 +372,7 @@ params! {
     /// The work session's key.
     KEY: "key", Type::Text, "the work session's key (omit in its own thread); decision.open and decision.close: the decision's key", [Lead, Lane], false;
     /// A direct work request.
-    REQUEST: "request", Type::Text, "direct work brief", [Lead], false;
+    REQUEST: "request", Type::Text, "standalone assignment instead of the owner's words; omit to delegate his request", [Lead], false;
     /// A file containing a direct work request.
     REQUEST_FILE: "request_file", Type::Text, "absolute path to brief instead of request", [Lead], false;
     /// Optional completion signals.
@@ -430,7 +430,7 @@ params! {
     /// Changes to a guidance file.
     EDITS: "edits", Type::Each(&Type::Object(EDIT_FIELDS)), "guidance.propose: 1 to 16 numbered changes to show the owner, in order", [Lead], false;
     /// Who the work session needs a reply from.
-    NEEDS: "needs", Type::Choice(&["none", "owner", "cataly", "lead"]), "report: none for information; owner or cataly only for a required reply (lead deprecated)", [Lane], false;
+    NEEDS: "needs", Type::Choice(&["none", "owner", "cataly", "lead"]), "report: none for quiet progress, cataly for an action or reply, owner for a new decision (lead deprecated)", [Lane], false;
     /// A voice request ID.
     VOICE: "voice", Type::Text, "voice.reply: the ID in [voice request <id>]", [Lead], false;
     /// A worker's address.

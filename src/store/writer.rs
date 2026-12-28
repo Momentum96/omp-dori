@@ -39,6 +39,13 @@ pub(crate) enum Request {
     RunPid(i64, i64, Reply<()>),
     RunEnded(RunEnd, Reply<()>),
     Apply(Apply, Reply<Vec<EventRecord>>),
+    FollowPr {
+        job: String,
+        pr: String,
+        lane: Option<String>,
+        thread: Option<String>,
+        reply: Reply<()>,
+    },
     Delivery {
         event_id: i64,
         destination: String,
@@ -202,6 +209,13 @@ fn execute(tx: &Transaction<'_>, req: Request) -> rusqlite::Result<Finisher> {
         }),
         Request::RunEnded(end, r) => step(tx, r, |t| run_ended(t, &end)),
         Request::Apply(apply, r) => step(tx, r, |t| apply_state(t, apply)),
+        Request::FollowPr {
+            job,
+            pr,
+            lane,
+            thread,
+            reply,
+        } => step(tx, reply, |t| follow_pr(t, &job, &pr, lane, thread)),
         Request::Delivery {
             event_id,
             destination,
@@ -507,7 +521,94 @@ fn write_memory(tx: &Transaction<'_>, writes: &[MemoryWrite]) -> rusqlite::Resul
     Ok(())
 }
 
-fn apply_state(tx: &Transaction<'_>, a: Apply) -> rusqlite::Result<Vec<EventRecord>> {
+fn follow_pr(
+    tx: &Transaction<'_>,
+    job: &str,
+    pr: &str,
+    lane: Option<String>,
+    thread: Option<String>,
+) -> rusqlite::Result<()> {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use crate::jobs::owner::pr::{FOLLOW, FOLLOW_STATE, LINK, Link};
+
+    let current: Option<String> = tx
+        .prepare_cached(
+            "SELECT value FROM job_memory WHERE job = ?1 AND subject = ?2 AND condition = ?3 AND dry = 0",
+        )?
+        .query_row(params![job, pr, FOLLOW], |r| r.get(0))
+        .optional()?;
+    let write = |condition: &str, value| MemoryWrite {
+        job: job.into(),
+        subject: pr.into(),
+        condition: condition.into(),
+        dry: false,
+        value,
+    };
+    let mut changes = Vec::new();
+    let since = if let Some(start) = current {
+        start
+    } else {
+        // An in-flight tick must distinguish a re-follow in the same millisecond.
+        static NEXT: AtomicI64 = AtomicI64::new(0);
+        NEXT.fetch_max(crate::sys::now_ms(), Ordering::Relaxed);
+        let start = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
+        // An older tick may have left a cursor or failure state after unfollow.
+        changes.extend(FOLLOW_STATE.map(|key| write(key, None)));
+        changes.push(write(FOLLOW, Some(start.clone())));
+        start
+    };
+    let link = lane
+        .map(|lane| {
+            serde_json::to_string(&Link {
+                lane,
+                thread,
+                since,
+            })
+        })
+        .transpose()
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    changes.push(write(LINK, link));
+    write_memory(tx, &changes)
+}
+
+/// Every PR change writes its cursor or failure state. Check each changed subject once,
+/// in the same transaction as its events, leaving other PRs and job bookkeeping alone.
+fn retain_followed(tx: &Transaction<'_>, a: &mut Apply) -> rusqlite::Result<()> {
+    let mut checked = std::collections::HashMap::new();
+    let mut current = tx.prepare_cached(
+        "SELECT (SELECT value FROM job_memory WHERE job=?1 AND subject=?2 AND dry=?3 AND condition='link') \
+         FROM job_memory WHERE job=?1 AND subject=?2 AND dry=?3 AND condition='follow' AND value=?4",
+    )?;
+    for w in &a.memory {
+        let Some((pr, start)) = a.pr_follows.remove_entry(&w.subject) else {
+            continue;
+        };
+        let key = params![w.job, w.subject, w.dry, start];
+        // No row: that follow ended. A NULL link still belongs to a live follow.
+        let follow = current
+            .query_row(key, |r| r.get::<_, Option<String>>(0))
+            .optional()?;
+        checked.insert(pr, follow.map(|link| (start, link)));
+    }
+    a.memory
+        .retain(|w| !matches!(checked.get(&w.subject), Some(None)));
+    a.events.retain_mut(|e| match checked.get(&e.subject) {
+        None => true,
+        Some(None) => false,
+        Some(Some((start, link))) => {
+            let original = a.pr_links.get(&e.subject).map(String::as_str);
+            crate::jobs::owner::pr::route(e, start, original, link.as_deref(), a.pr_destinations);
+            true
+        }
+    });
+    Ok(())
+}
+
+fn apply_state(tx: &Transaction<'_>, mut a: Apply) -> rusqlite::Result<Vec<EventRecord>> {
+    if !a.pr_follows.is_empty() {
+        retain_followed(tx, &mut a)?;
+    }
     write_memory(tx, &a.memory)?;
     if let Some(run) = a.run {
         tx.execute(
