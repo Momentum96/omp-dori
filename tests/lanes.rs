@@ -4014,12 +4014,14 @@ fn check_owner_authority(b: &mut Bridge, session: &Value, said: &Cited, ops: &[V
             assert!(err, "{op} ran without the owner's word: {why}");
         }
     }
-    // Following a PR needs no word: it reaches the PR job, which this hub lacks.
+    // Following a PR needs no word: both operations reach job selection.
+    // An explicit missing job is not a request for the on-demand follower.
     for op in ["pr.follow", "pr.unfollow"] {
-        let input = json!({ "op": op, "pr": "o/r#1" });
+        let input = json!({ "op": op, "pr": "o/r#1", "name": "missing" });
         let (why, err) = lead_tool(b, session, &format!("{op}-free"), input);
         assert!(
-            err && why.contains("no job of kind pr") && !why.contains("owner's message"),
+            err && why.contains("'missing' is not a job of kind pr")
+                && !why.contains("owner's message"),
             "{op}: {why}"
         );
     }
@@ -5765,7 +5767,8 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     // the first in the channel).
     let split = 800_000_000_000_000_103u64;
     let request = format!(
-        "do the session check in a new thread\n{}\nInclude the logout timeout.",
+        "do the session check in a new thread\n{}\nInclude the logout timeout.\n\
+         If CI passes, merge into main, then close the issue. Do not release.",
         "Check both contexts. ".repeat(26)
     );
     fake.say(FakeDiscord::message(&thread_a, split, OWNER, &request));
@@ -5797,6 +5800,7 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
         "op": "work.open", "key": "session-check", "title": "Check sessions",
         "checks": [{ "kind": "command", "argv": ["true"] }],
         "thread_from": source,
+        "note": "The session test is in auth.",
         "kickoff": "Checking sessions; done when the check true passes.",
         "cwd": repo, "worktree": { "path": wt_b, "branch": "lane-b", "base": "HEAD" },
     });
@@ -5810,6 +5814,10 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
         "{prompt}"
     );
     assert!(prompt.contains("Include the logout timeout."), "{prompt}");
+    assert!(
+        prompt.contains("> If CI passes, merge into main, then close the issue. Do not release.")
+    );
+    assert!(prompt.contains("Cataly's note: The session test is in auth."));
     // A source handed to the first lane is not authority over its sibling.
     let (why, refused) = lead_tool(
         &mut b,

@@ -37,7 +37,7 @@ const BEFORE_WORK_MODEL: &str = "Cataly operations. Set op and the named fields 
     OMP journal. job.question (name, message): read the current question on that watch. \
     timers, timer.set (name, text, at or cron + zone, message?), timer.cancel (name, reason?). \
     promise.set (message, one of at within 36h, every or key), promise.end (message). \
-    pr.follow (pr, name?, key?: work session for feedback and failed checks, \
+    pr.follow (pr, name?, key?: responsible work session; feedback and new failures, not CI approval, \
     thread?: discord:<thread> or none), pr.unfollow (pr, name?).\n\
     Records: digest (since?), inbox, inbox.confirm (index): verify delivery without resending. \
     relay.recover (room): release an uncertain hand-off without dropping queued messages. \
@@ -63,8 +63,8 @@ const BEFORE_WORK_MODEL: &str = "Cataly operations. Set op and the named fields 
     Work: work.open (key, title, ";
 const AFTER_WORK_MODEL: &str = ", request? or request_file?, origin?, note?, thread? or thread_from?, \
     kickoff?, cwd?, worktree?, worker?, workspace?, look_only? or workflow?, checks?, request_id?, \
-    expires_hours?, message? for owner cap override). Give a direct brief or use verified owner \
-    words from origin or thread_from with optional note. thread reuses discord:<thread>; thread_from \
+    expires_hours?, message? for owner cap override). Pass the owner's request with origin or \
+    thread_from plus optional note; request or request_file replaces his words. thread reuses discord:<thread>; thread_from \
     starts a new thread. Checks: command with argv or owner with text; omitted or [] means none. \
     work.status (key?, all?), work.history (key), work.reports (key), work.read (key, count?), \
     work.subagents (key), work.drift, work.spend (key?). \

@@ -1037,6 +1037,113 @@ fn delivery_doubt_status_counts_only_target_in_doubt_and_keeps_retained_reason()
     hub.stop();
 }
 
+/// Release a real rpc-ui turn only after its reports and goal change. No final words are
+/// required for a handoff; the fake emits `agent_end`, `prompt_result` and `session_settled`.
+fn progress_turn(
+    hub: &TestHub,
+    rec: &Value,
+    bridge: &mut Bridge,
+    mark: &str,
+    needs: &[&str],
+    status: &str,
+) {
+    let key = rec["key"].as_str().unwrap();
+    let id = rec["session_id"].as_str().unwrap();
+    hub.fixture("omp", "release", None);
+    hub.fixture("omp", "hold", Some("progress-turn"));
+    hub.fixture("omp", "lane-answer.json", Some("\"\""));
+    lane(hub, "send", &json!({"key":key, "text":"progress-turn"})).unwrap();
+    let held = data(hub).join(format!("held-{id}"));
+    hub.until(WAIT, || {
+        (held.exists() && record(hub, key)["agent"] == "working").then_some(())
+    });
+    for (i, who) in needs.iter().enumerate() {
+        let text = format!("{mark}-{i}");
+        let reply = bridge.lane_tool(
+            &text,
+            &rec["session_id"],
+            json!({"op":"report", "text":text, "needs":who}),
+        );
+        assert_eq!(reply["error"], false, "{reply}");
+    }
+    let file = data(hub).join(format!("goal-{id}"));
+    let pending = file.with_extension("tmp");
+    std::fs::write(&pending, status).unwrap();
+    std::fs::rename(pending, file).unwrap();
+    hub.fixture("omp", "release", Some(""));
+    let finished = data(hub).join(format!("held-finished-{id}"));
+    let (agent, goal) = match status {
+        "budget-limited" => ("blocked", "blocked"),
+        _ => ("idle", status),
+    };
+    hub.until(WAIT, || {
+        let read = lane(hub, "read", &json!({"key":key})).unwrap();
+        (finished.exists() && read["status"] == agent && read["goal"]["status"] == goal)
+            .then_some(())
+    });
+}
+
+#[test]
+fn only_a_pause_after_quiet_progress_hands_off_once_to_cataly() {
+    let (fake, mut hub, work) = discord_lane_hub_with(|_| "work_threads = 'work'\n".into());
+    open(
+        &hub,
+        "review",
+        &json!({"thread":format!("discord:{THREAD}"), "cwd":work}),
+    );
+    let rec = record(&hub, "review");
+    let (mut bridge, _) = hello(&hub, &rec);
+    let mut turn = |mark: &str, needs: &[&str], status: &str| {
+        progress_turn(&hub, &rec, &mut bridge, mark, needs, status);
+    };
+    turn("earlier", &["none"], "active");
+    turn("no-report", &[], "paused");
+    turn("question", &["owner", "none"], "paused");
+    turn("decision", &["cataly"], "paused");
+    turn("result", &["none"], "paused");
+
+    let (_, received) = lead_received(&hub, "work.reports");
+    assert!(received.lines().any(|line| {
+        line.contains("review") && line.contains("work.reports") && line.contains("Needs: Cataly")
+    }));
+    assert_eq!(goal(&hub, &rec["session_id"]), "paused");
+    turn("budget", &["none"], "budget-limited");
+    let urgent: Vec<_> = work_messages(&hub)
+        .into_iter()
+        .filter(|(_, wakes, fields, _)| *wakes && fields["lane"] == "review")
+        .collect();
+    assert_eq!(urgent.len(), 3, "{urgent:?}");
+    assert_eq!(urgent[0].0, "question-0");
+    assert_eq!(urgent[1].0, "decision-0");
+    let (notice, _, fields, body) = &urgent[2];
+    assert_eq!(fields["needs"], "lead");
+    assert!(notice.contains("paused") && notice.contains("#5") && notice.contains("work.reports"));
+    assert!(!notice.contains("result-0") && body.is_none());
+    let posts = hub.until(WAIT, || {
+        let posts = thread_posts(&fake);
+        posts
+            .iter()
+            .any(|p| p.contains("budget-0"))
+            .then_some(posts)
+    });
+    assert_eq!(posts.iter().filter(|p| p.contains("result-0")).count(), 1);
+    assert!(!posts.iter().any(|p| p.contains("work.reports")));
+    hub.stop();
+}
+
+#[test]
+fn paused_progress_without_a_lead_does_not_page_the_owner() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "solo", &json!({}));
+    let rec = record(&hub, "solo");
+    let (mut bridge, _) = hello(&hub, &rec);
+    progress_turn(&hub, &rec, &mut bridge, "private", &["none"], "paused");
+    set_goal_in_a_turn(&hub, &rec, "complete");
+    assert!(work_messages(&hub).iter().all(|(_, wakes, ..)| !wakes));
+    hub.stop();
+}
+
 /// The current submission of `key` once its failed check returned it and the lane pass, which
 /// looks at least every minute, stored that its session sits idle.
 fn idle_after_failed_check(hub: &TestHub, key: &str) -> Value {
@@ -1051,6 +1158,30 @@ fn idle_after_failed_check(hub: &TestHub, key: &str) -> Value {
             && submission["rejected_idle"]["told"] == false)
             .then_some(submission)
     })
+}
+
+#[test]
+fn fresh_work_after_a_failed_proof_hands_off_its_paused_progress() {
+    let (mut hub, _) = lane_hub("[cataly]\nmodel = 'fake/chat'\n");
+    start(&mut hub);
+    open(
+        &hub,
+        "returned",
+        &json!({"checks":[{"kind":"command", "argv":["false"]}]}),
+    );
+    lane(&hub, "submit", &json!({"key":"returned"})).unwrap();
+    idle_after_failed_check(&hub, "returned");
+
+    let rec = record(&hub, "returned");
+    let (mut bridge, _) = hello(&hub, &rec);
+    progress_turn(&hub, &rec, &mut bridge, "revised", &["none"], "paused");
+    let (_, received) = lead_received(&hub, "Goal paused after progress #1");
+    assert!(received.lines().any(|line| {
+        line.contains("returned") && line.contains("work.reports") && line.contains("Needs: Cataly")
+    }));
+    assert_eq!(record(&hub, "returned")["state"], "rejected");
+    assert_eq!(goal(&hub, &rec["session_id"]), "paused");
+    hub.stop();
 }
 
 /// With the hub down, moves the start of the untold idle stretch stored at `path` back 15 minutes;

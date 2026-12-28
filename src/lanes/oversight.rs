@@ -444,6 +444,88 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
+    /// Recheck the session behind a pause or answer while holding the lane turn.
+    async fn answer_target(&self, key: &str, session: &Arc<R::Session>) -> Option<Record> {
+        let (rec, _, live) = self.control_session(key, None).await.ok()?;
+        if !Arc::ptr_eq(session, &live)
+            || !matches!(rec.state, State::Running | State::Rejected | State::Claimed)
+            || rec.intent.is_some()
+            || rec.model_request.is_some()
+            || rec.pending_reopen.is_some()
+            || rec.lost.is_some()
+        {
+            return None;
+        }
+        Some(rec)
+    }
+
+    async fn waiting_answers(&self, rec: &Record, snap: &crate::host::Snapshot) -> Option<usize> {
+        let rows = self.mailbox(&rec.key).list().await.ok()?;
+        Some(
+            rows.iter()
+                .filter(|(_, row)| super::life::answers(row, rec, snap))
+                .count(),
+        )
+    }
+
+    /// Only an unheld headless pause is attributable to the lane. Leave the goal and
+    /// report untouched; the notice points Cataly back to the progress receipt.
+    pub(super) async fn paused_progress(
+        &self,
+        key: &str,
+        session: &Arc<R::Session>,
+        (after, until): (i64, i64),
+    ) -> Option<Emit> {
+        let paused = || {
+            let snap = session.snapshot();
+            snap.fresh
+                && snap.settled_idle()
+                && !snap.input_blocked
+                && snap.quota_blocked.is_none()
+                && snap
+                    .goal
+                    .as_ref()
+                    .is_some_and(|g| g.status == GoalStatus::Paused)
+        };
+        if !paused() || self.cfg().lead.is_none() {
+            return None;
+        }
+        let _turn = self.wait_turn(key).await;
+        let mut rec = self.answer_target(key, session).await?;
+        // A failed check returns work immediately. Continue instead asks for a quiet
+        // wait, covered by the same first settled stretch as the idle notice.
+        let working = rec.state == State::Running
+            || rec.rejected_idle().is_some()
+            || rec
+                .continued_idle()
+                .and_then(|slot| *slot)
+                .is_some_and(|wait| until > wait.since);
+        if !working
+            || rec.runtime != crate::config::session::RuntimeKind::Headless
+            || self.waiting_answers(&rec, &session.snapshot()).await? != 0
+        {
+            return None;
+        }
+        let number = self
+            .env
+            .store
+            .read(move |r| r.quiet_turn_report(&rec.key, &rec.run_id, after, until))
+            .await
+            .ok()??;
+        paused().then(|| {
+            report_event(
+                key,
+                &format!(
+                    "Goal paused after progress #{number}. Check work.reports for next steps."
+                ),
+                number,
+                false,
+                false,
+                Some(Needs::Lead),
+            )
+        })
+    }
+
     /// A turn without a covering report posts its last words once, masked as the hub's other
     /// posts. A read failure does not license a duplicate or a guess at the destination.
     pub(super) async fn turn_words(&self, key: &str, handle: &str, turn: super::life::Turn) {
@@ -780,10 +862,7 @@ impl<R: Runtime> Lanes<R> {
             || (matches!(
                 snap.goal.as_ref().map(|g| g.status),
                 Some(GoalStatus::Paused | GoalStatus::Blocked)
-            ) && self.mailbox(&rec.key).list().await.is_ok_and(|rows| {
-                rows.iter()
-                    .any(|(_, row)| super::life::answers(row, rec, snap))
-            }))
+            ) && self.waiting_answers(rec, snap).await.is_some_and(|n| n > 0))
         {
             self.inboxes.gate(&rec.key).paused_answer.notify_one();
         }
@@ -797,25 +876,9 @@ impl<R: Runtime> Lanes<R> {
         session: &Arc<R::Session>,
     ) -> Option<tokio::time::Instant> {
         let turn = self.wait_turn(key).await;
-        let (rec, _, live) = self.control_session(key, None).await.ok()?;
-        if !Arc::ptr_eq(session, &live)
-            || !matches!(rec.state, State::Running | State::Rejected | State::Claimed)
-            || rec.intent.is_some()
-            || rec.model_request.is_some()
-            || rec.pending_reopen.is_some()
-            || rec.lost.is_some()
-        {
-            return None;
-        }
+        let rec = self.answer_target(key, session).await?;
         let snap = session.snapshot();
-        let waiting = self
-            .mailbox(key)
-            .list()
-            .await
-            .ok()?
-            .iter()
-            .filter(|(_, row)| super::life::answers(row, &rec, &snap))
-            .count();
+        let waiting = self.waiting_answers(&rec, &snap).await?;
         let goal = || session.snapshot().goal.as_ref().map(|g| g.status);
         let mut status = goal();
         if waiting > 0

@@ -10,6 +10,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use crate::config::owner::{DEFAULT_PR, default_pr};
 use crate::config::{Config, Job, Trigger, Work};
 use crate::store::{EventRecord, JOB_BATCH, JobPatch, JobRegistration, JobRow};
 use crate::sys::now_ms;
@@ -105,6 +106,18 @@ fn fresh_due(job: &Job, now: i64) -> Option<i64> {
     }
 }
 
+fn registration(job: &Job, now: i64) -> JobRegistration {
+    JobRegistration {
+        name: job.name.clone(),
+        kind: job.kind(),
+        trigger: job.trigger.canonical(),
+        next_due_ms: fresh_due(job, now),
+        now_ms: now,
+        restart: false,
+        discard_dry: false,
+    }
+}
+
 struct Slot {
     job: Arc<Job>,
     row: JobRow,
@@ -133,6 +146,7 @@ pub(super) async fn scheduler(ctx: Arc<Ctx>) -> Result<(), JobsError> {
         let initial = Arc::clone(&config_rx.borrow_and_update());
         sched.reconcile(&ctx, &initial).await?;
     }
+    sched.follows(&ctx, false).await?;
     loop {
         if *shutdown.borrow() {
             return Ok(());
@@ -216,18 +230,18 @@ impl Sched {
 
     /// Register in config order, one bounded writer transaction at a time.
     async fn reconcile(&mut self, ctx: &Ctx, config: &Config) -> Result<(), JobsError> {
-        if config.jobs.is_empty() {
+        if config.jobs.is_empty() && !self.slots.contains_key(DEFAULT_PR) {
             // Reservations outlive the config; only OnceFinished can release them.
             self.slots = HashMap::new();
             self.heap = BinaryHeap::new();
             return Ok(());
         }
         let now = now_ms();
-        // Every configured job is put back below. Keep its old slot for transitions and
-        // in-flight claims, but none of the old deadlines can still be current.
-        self.heap.clear();
+        // Configured jobs are put back below. Explicit follows are independent of reloads.
+        self.heap.retain(|Reverse((_, _, name))| name == DEFAULT_PR);
         let sparse = self.slots.capacity() > SPARSE_FACTOR * config.jobs.len();
-        self.slots.retain(|name, _| config.jobs.contains_key(name));
+        self.slots
+            .retain(|name, _| name == DEFAULT_PR || config.jobs.contains_key(name));
         if sparse {
             self.slots.shrink_to(config.jobs.len());
         }
@@ -241,14 +255,10 @@ impl Sched {
                     // Each name occurs once, so its slot still holds the previous configuration.
                     let old = self.slots.get(name).map(|slot| &slot.job);
                     JobRegistration {
-                        name: name.clone(),
-                        kind: job.kind(),
-                        trigger: job.trigger.canonical(),
-                        next_due_ms: fresh_due(job, now),
-                        now_ms: now,
                         restart: old.is_some_and(|old| !old.enabled && job.enabled)
                             && !matches!(job.trigger, Trigger::Once { .. }),
                         discard_dry: old.is_some_and(|old| old.dry_run && !job.dry_run),
+                        ..registration(job, now)
                     }
                 })
                 .collect();
@@ -263,8 +273,36 @@ impl Sched {
         Ok(())
     }
 
+    /// Recover the stored deadline on startup. After a follow change or a tick, keep one
+    /// slot only while there is something left to read. Merged PRs remain listed.
+    async fn follows(&mut self, ctx: &Ctx, restart: bool) -> Result<(), JobsError> {
+        let (active, row) = ctx
+            .store
+            .read(|r| Ok((r.has_unmerged_follow(DEFAULT_PR)?, r.job(DEFAULT_PR)?)))
+            .await?;
+        if !active {
+            self.slots.remove(DEFAULT_PR);
+        } else if let (Some(slot), Some(row)) = (self.slots.get(DEFAULT_PR), row) {
+            // A timed-out gh can still be exiting after the next deadline commits.
+            if slot.row.next_due_ms.or(slot.in_flight) != row.next_due_ms {
+                self.put(DEFAULT_PR, Arc::clone(&slot.job), row);
+            }
+        } else {
+            let job = Arc::new(default_pr());
+            let reg = JobRegistration {
+                restart,
+                ..registration(&job, now_ms())
+            };
+            for row in ctx.store.register_jobs(vec![reg]).await? {
+                self.put(DEFAULT_PR, Arc::clone(&job), row);
+            }
+        }
+        Ok(())
+    }
+
     async fn command(&mut self, ctx: &Ctx, command: Command) -> Result<(), JobsError> {
         match command {
+            Command::Refresh(name) if name == DEFAULT_PR => self.follows(ctx, true).await,
             Command::Refresh(name) => self.refresh(ctx, &name).await,
             Command::OnceFinished(name) => {
                 self.pending_once.remove(&name);
@@ -282,6 +320,9 @@ impl Sched {
                 let Some(slot) = self.slots.get(&name) else {
                     return Ok(());
                 };
+                if name == DEFAULT_PR && slot.in_flight != Some(scheduled_ms) {
+                    return Ok(());
+                }
                 let Some(every) = slot.job.trigger.every() else {
                     return Ok(());
                 };
@@ -291,7 +332,11 @@ impl Sched {
                     ..JobPatch::default()
                 };
                 ctx.store.patch_job(name.clone(), patch).await?;
-                self.refresh(ctx, &name).await
+                if name == DEFAULT_PR {
+                    self.follows(ctx, true).await
+                } else {
+                    self.refresh(ctx, &name).await
+                }
             }
         }
     }
@@ -503,6 +548,7 @@ mod tests {
     use crate::config::file::toml_string;
     use crate::jobs::COMMAND_SLOTS;
     use crate::jobs::cron::parse;
+    use crate::jobs::owner::pr;
     use crate::jobs::tests::{ctx_in, ctx_with, jobs_of};
 
     #[cfg(unix)]
@@ -520,6 +566,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_readable_explicit_follows_keep_one_deadline() {
+        let (ctx, _stop, _dir) = ctx_with("", "sched-pr");
+        let jobs = jobs_of(&ctx);
+        let mut sched = Sched::default();
+        sched.follows(&ctx, false).await.unwrap();
+        let stored = || ctx.store.read(|r| r.job(DEFAULT_PR));
+        assert!(stored().await.unwrap().is_none());
+
+        let mut commands = ctx.commands.lock().await;
+        let mut next = || commands.try_recv().unwrap();
+        for pr in ["o/r#1", "o/r#1", "o/r#2"] {
+            jobs.pr_follow(pr, None, None, None).await.unwrap();
+            sched.command(&ctx, next()).await.unwrap();
+            sched.reconcile(&ctx, &ctx.config()).await.unwrap();
+            assert_eq!(sched.heap.len(), 1);
+        }
+        let job = &sched.slots[DEFAULT_PR].job;
+        assert_eq!(job.destinations, Vec::<String>::new());
+        assert!(!crate::config::valid_name(&job.name));
+        let merged = pr::Cursor {
+            state: "merged".into(),
+            ..pr::Cursor::default()
+        };
+        let cursor = serde_json::to_string(&merged).unwrap();
+        jobs.write_memory(DEFAULT_PR, "o/r#1", [("cursor", Some(cursor))])
+            .await
+            .unwrap();
+        sched.command(&ctx, next()).await.unwrap();
+        assert_eq!(sched.heap.len(), 1);
+        jobs.pr_unfollow("o/r#2", None).await.unwrap();
+        sched.command(&ctx, next()).await.unwrap();
+        sched.fire_due(&ctx, i64::MIN).await.unwrap();
+        assert!(sched.heap.is_empty());
+        assert!(sched.slots.is_empty());
+        assert_eq!(jobs.pr_list().await.unwrap()[0].state, "merged");
+
+        jobs.pr_unfollow("o/r#1", None).await.unwrap();
+        sched.command(&ctx, next()).await.unwrap();
+        sched.follows(&ctx, false).await.unwrap();
+        assert!(sched.slots.is_empty());
+
+        // A late completion cannot advance a new slot's first read.
+        jobs.pr_follow("o/r#1", None, None, None).await.unwrap();
+        sched.command(&ctx, next()).await.unwrap();
+        let row = stored().await.unwrap().unwrap();
+        let stale = Command::Finished {
+            name: DEFAULT_PR.into(),
+            scheduled_ms: 1,
+            finished_ms: now_ms(),
+        };
+        sched.command(&ctx, stale).await.unwrap();
+        assert_eq!(stored().await.unwrap().unwrap(), row);
+        assert_eq!(jobs.pr_list().await.unwrap()[0].state, "not read yet");
+
+        // Cleanup owns the old claim, not the next scheduled occurrence.
+        let cleanup = ctx.claim(&sched.slots[DEFAULT_PR].job).unwrap();
+        let later = row.next_due_ms.unwrap() + 180_000;
+        let patch = JobPatch {
+            next_due_ms: Some(Some(later)),
+            ..JobPatch::default()
+        };
+        ctx.store.patch_job(DEFAULT_PR.into(), patch).await.unwrap();
+        sched.follows(&ctx, true).await.unwrap();
+        assert_eq!(sched.slots[DEFAULT_PR].row.next_due_ms, Some(later));
+        drop(cleanup);
+    }
+
+    #[tokio::test]
     async fn idle_scheduler_releases_the_replaced_config() {
         use futures_util::FutureExt as _;
 
@@ -527,7 +641,7 @@ mod tests {
         let initial = Arc::downgrade(&ctx.config());
         let task = scheduler(Arc::clone(&ctx));
         tokio::pin!(task);
-        // With no jobs each poll can finish reconciliation and park immediately.
+        // With no configured jobs the first poll can release the config before reading follows.
         assert!(task.as_mut().now_or_never().is_none());
         ctx.config_tx.send_replace(Arc::new(Config::default()));
         assert!(task.as_mut().now_or_never().is_none());

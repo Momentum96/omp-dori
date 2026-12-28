@@ -530,6 +530,19 @@ impl Reads {
             .collect()
     }
 
+    /// A missing cursor needs its first read. Don't load an entire watch's comment and
+    /// check history into the scheduler just to decide if it has another tick.
+    pub(crate) fn has_unmerged_follow(&self, job: &str) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM job_memory f LEFT JOIN job_memory c \
+             ON c.job=f.job AND c.subject=f.subject AND c.condition='cursor' AND c.dry=0 \
+             WHERE f.job=?1 AND f.condition='follow' AND f.dry=0 \
+             AND (CASE WHEN json_valid(c.value) THEN json_extract(c.value, '$.state') END) IS NOT 'merged')",
+            [job],
+            |r| r.get(0),
+        )
+    }
+
     /// A single transition-memory value, addressed by its primary key.
     pub(crate) fn memory_value(
         &self,

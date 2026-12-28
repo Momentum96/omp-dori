@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Cataly now asks work sessions to follow your original request through its
+  authorized steps. If a headless session pauses its goal after a progress
+  update, Cataly gets one private handoff. Ordinary progress stays quiet.
+- `pr.follow` also works without a configured PR job. The linked work session
+  or Cataly hears about failing CI even on the first read. On rollback,
+  older hubs only track configured jobs; unfollow on-demand PRs first or
+  follow them again with a configured job on the older version.
 - Ask to see guidance edits here in English or Korean, even alongside other context.
   You can reply “yes, show me” to a counts question in the same room. Long previews
   now span messages, with one approval line at the end. Home paths display as `~`;

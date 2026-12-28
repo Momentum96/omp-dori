@@ -663,6 +663,23 @@ impl Reads {
         Ok(candidates)
     }
 
+    /// The last progress receipt, only if no report in this turn already woke Cataly.
+    pub(crate) fn quiet_turn_report(
+        &self,
+        key: &str,
+        run: &str,
+        after: i64,
+        until: i64,
+    ) -> rusqlite::Result<Option<i64>> {
+        self.0.query_row(
+            "SELECT CASE WHEN COUNT(json_extract(evidence, '$.needs')) = 0 \
+                 AND MAX(relay = ?5) = 0 THEN MAX(number) END \
+             FROM reports WHERE key = ?1 AND run_id = ?2 AND at_ms > ?3 AND at_ms <= ?4",
+            params![key, run, after, until, HELD_FOR_CATALY],
+            |r| r.get(0),
+        )
+    }
+
     /// A report can speak only for the owner input already consumed when it was made.
     /// Prefer a confirmed post to an uncertain one, and never count a definite refusal.
     pub(crate) fn turn_report(

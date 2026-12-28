@@ -65,6 +65,11 @@ impl Memory {
         self.entries.get(condition)
     }
 
+    /// Pass a read-only condition to the writer without copying it or recording deletions.
+    pub(super) fn take_condition(&mut self, condition: &str) -> BTreeMap<String, String> {
+        self.entries.remove(condition).unwrap_or_default()
+    }
+
     /// Forgets a condition; returns what was stored.
     pub(crate) fn clear(&mut self, subject: &str, condition: &str) -> Option<String> {
         let previous = self.entries.get_mut(condition)?.remove(subject);

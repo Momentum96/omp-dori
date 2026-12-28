@@ -54,6 +54,30 @@ pub(crate) struct Pr {
     pub(crate) own: Own,
 }
 
+const GH: &str = "gh";
+const PR_EVERY: Duration = Duration::from_mins(3);
+const PR_TIMEOUT: Duration = Duration::from_mins(3);
+
+/// Configured names must start with a letter or digit.
+pub(crate) const DEFAULT_PR: &str = "@pr";
+
+/// The ordinary `pr` defaults, without a configured destination.
+pub(crate) fn default_pr() -> super::Job {
+    super::Job {
+        name: DEFAULT_PR.into(),
+        enabled: true,
+        dry_run: false,
+        destinations: Vec::new(),
+        templates: Vec::new(),
+        timeout: PR_TIMEOUT,
+        trigger: super::Trigger::Every { every: PR_EVERY },
+        work: super::Work::Owner(Owner::Pr(Pr {
+            gh: GH.into(),
+            own: Own::default(),
+        })),
+    }
+}
+
 /// `kind = "quota"` (OJ-07, WS-23).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Quota {
@@ -141,12 +165,7 @@ const KINDS: [(&str, Duration, Duration, Duration); 7] = [
         Duration::from_mins(1),
         Duration::from_mins(3),
     ),
-    (
-        "pr",
-        Duration::from_mins(3),
-        Duration::from_mins(1),
-        Duration::from_mins(3),
-    ),
+    ("pr", PR_EVERY, Duration::from_mins(1), PR_TIMEOUT),
     (
         "quota",
         Duration::from_mins(5),
@@ -316,10 +335,10 @@ fn gh_command(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> String {
     match s.string(errors, "gh") {
         Some(g) if g.trim().is_empty() || g.chars().any(char::is_control) => {
             errors.push(s.error("gh", "expected the gh command or path"));
-            "gh".to_string()
+            GH.to_string()
         }
         Some(g) => g.trim().to_string(),
-        None => "gh".to_string(),
+        None => GH.to_string(),
     }
 }
 

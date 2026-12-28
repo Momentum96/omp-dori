@@ -988,20 +988,88 @@ fn stock_lead_searches_a_work_sessions_models_without_switching() {
     assert!(l.hub.stop().success());
 }
 
+fn tool_replies(body: &Value) -> Option<usize> {
+    Some(
+        body["messages"]
+            .as_array()?
+            .iter()
+            .rev()
+            .take_while(|m| m["role"] != "user")
+            .filter(|m| m["role"] == "tool")
+            .count(),
+    )
+}
+
+/// Exercise the real goal tool and RPC readback, not just a pre-set paused snapshot.
+#[test]
+fn stock_pause_after_quiet_progress_hands_off_to_chat() {
+    if !enabled() {
+        return;
+    }
+    let (release, hold) = std::sync::mpsc::channel();
+    let hold = std::sync::Mutex::new(hold);
+    let tool = lane_tool_name();
+    let model = FakeModel::start_with_tools(move |text, body| {
+        if !text.contains("REPORT-THEN-PAUSE") {
+            return None;
+        }
+        let replies = tool_replies(body)?;
+        if replies == 0 && text.contains("QUEUE-SWITCH") {
+            hold.lock().unwrap().recv_timeout(WAIT).unwrap();
+        }
+        match replies {
+            0 => Some((
+                tool,
+                json!({"op":"report", "text":"PR opened", "needs":"none"}),
+            )),
+            1 => Some(("goal", json!({"op":"pause"}))),
+            _ => None,
+        }
+    });
+    let mut l = Lanes::with_provider(
+        "",
+        "[cataly]\nmodel = \"fake/primary\"\ncwd = \"{work}\"\n",
+        model,
+        &["primary", "second"],
+    );
+    l.start();
+    l.open("ci-lane");
+    wait_for_idle_lane(&l, "ci-lane");
+    assert_eq!(l.goal("ci-lane").as_deref(), Some("active"));
+    l.lane(
+        "send",
+        &json!({"key":"ci-lane", "text":"REPORT-THEN-PAUSE"}),
+    )
+    .unwrap();
+    let notice = provider_request(&l, "Goal paused after progress #1");
+    assert!(latest(&notice, "user").contains("Needs: Cataly"));
+    assert_eq!(l.goal("ci-lane").as_deref(), Some("paused"));
+
+    // Hold the next inference until the switch is queued. Its model readback can
+    // publish a later event than all three settlement frames for this same turn.
+    let text = "REPORT-THEN-PAUSE QUEUE-SWITCH";
+    l.lane("send", &json!({"key":"ci-lane", "text":text}))
+        .unwrap();
+    provider_request(&l, text);
+    let queued = l
+        .lane("model", &json!({"key":"ci-lane", "model":"fake/second"}))
+        .unwrap();
+    assert!(queued.as_str().unwrap().contains("queued"), "{queued}");
+    release.send(()).unwrap();
+    let notice = provider_request(&l, "Goal paused after progress #2");
+    assert!(latest(&notice, "user").contains("Needs: Cataly"));
+    assert_eq!(work_status(&l, "ci-lane")["live_model"], "fake/second");
+    assert_eq!(l.goal("ci-lane").as_deref(), Some("paused"));
+    assert!(l.hub.stop().success());
+}
+
 fn thread_switch_model(tag: String) -> FakeModel {
     let tool = lane_tool_name();
     FakeModel::start_with_tools(move |text, body| {
         if !text.contains(&tag) {
             return None;
         }
-        let replies = body["messages"]
-            .as_array()?
-            .iter()
-            .rev()
-            .take_while(|m| m["role"] != "user")
-            .filter(|m| m["role"] == "tool")
-            .count();
-        let model = match replies {
+        let model = match tool_replies(body)? {
             0 => "second",
             1 => "not-a-fake-id",
             2 => return Some((tool, json!({"op":"models", "model":"secondary"}))),
