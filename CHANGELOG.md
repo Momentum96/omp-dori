@@ -2,11 +2,12 @@
 
 ## Unreleased
 
-- When submitted work fails its checks and its session then sits idle for 15 minutes,
-  Cataly tells you through the usual work alerts so you can continue or close it. You
-  get at most one notice per submission, even if the hub restarts. Rolling back to 0.3.2
-  needs no migration. If that version rewrites the work record, the notice may repeat
-  after you upgrade again.
+- After failed checks and 15 minutes idle, Cataly tries to send at most one work
+  alert per submission, even across hub restarts. It stays quiet while waiting for
+  instructions after **Continue**. A new turn restores the usual active-goal alert
+  for each new idle stretch. Rolling back needs no migration, but an older hub
+  (including 0.3.1 and 0.3.2) can drop the optional alert marker when rewriting the
+  work record. The failed-submission alert may then repeat after you upgrade again.
 
 ## 0.3.2 (2026-12-28)
 

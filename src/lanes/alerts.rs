@@ -6,7 +6,9 @@
 //! terminal result when an acknowledged reopen owes one.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
+use super::record::Record;
 use super::replies::Reply;
 use super::{Lanes, Posted};
 use crate::config::Language;
@@ -75,6 +77,20 @@ impl Said {
     }
 }
 
+/// A fixed route never looks up the key again, even when the original run had no room.
+enum AlertRoom {
+    Current,
+    Fixed(Option<String>),
+}
+
+fn alert_room(rec: &Record) -> Option<String> {
+    // Startup notices belong in the home room until a fresh workspace has a session.
+    if rec.empty_kickoff_pending || rec.unbound_empty_open() {
+        return None;
+    }
+    rec.room().map(str::to_string)
+}
+
 /// One lane alert before routing.
 struct Alert<'a> {
     /// The alert's name, English, for the event log.
@@ -83,8 +99,7 @@ struct Alert<'a> {
     detail: &'a str,
     /// A hold, a dialog waiting, a delivery in doubt: wake the lead when routed there.
     urgent: bool,
-    /// Off for an alert about a post to the lane's thread that failed: it goes to the home room.
-    thread: bool,
+    room: AlertRoom,
     /// Only an owner-facing hold notice can carry the promised terminal reply.
     reopen: Option<&'a mut Reply>,
 }
@@ -95,7 +110,7 @@ impl<'a> Alert<'a> {
             what,
             detail,
             urgent,
-            thread: true,
+            room: AlertRoom::Current,
             reopen: None,
         }
     }
@@ -213,6 +228,26 @@ impl<R: Runtime> Lanes<R> {
         self.raise(key, Alert::new(what, detail, urgent)).await;
     }
 
+    /// The watch has reserved this notice and released the turn. Keep Discord off the watch
+    /// and use the reserving run's room even if the key is reused before the task runs.
+    pub(super) fn post_idle_alert(
+        self: &Arc<Self>,
+        rec: &Record,
+        what: &'static str,
+        detail: String,
+    ) {
+        let lanes = Arc::clone(self);
+        let key = rec.key.clone();
+        let room = AlertRoom::Fixed(alert_room(rec));
+        crate::sys::spawn_detached(async move {
+            let alert = Alert {
+                room,
+                ..Alert::new(what, &detail, true)
+            };
+            lanes.raise(&key, alert).await;
+        });
+    }
+
     /// A failed change may already be live but not saved. Don't quote provider errors or
     /// claim the old model is still running; identify the request instead.
     pub(super) async fn model_result(&self, key: &str, selector: &str, result: Result<&str, &str>) {
@@ -323,7 +358,7 @@ impl<R: Runtime> Lanes<R> {
     /// Like [`Lanes::alert`], but any owner notice goes home, never to the failed thread.
     pub(super) async fn alert_home(&self, key: &str, what: &str, detail: &str, urgent: bool) {
         let alert = Alert {
-            thread: false,
+            room: AlertRoom::Fixed(None),
             ..Alert::new(what, detail, urgent)
         };
         self.raise(key, alert).await;
@@ -362,7 +397,7 @@ impl<R: Runtime> Lanes<R> {
             .with("detail", alert.detail)
             .with("notice", &words)
             .with("to", if tell_owner { "owner" } else { "lead" });
-        let posted = tell_owner && alert.thread && self.post_alert(key, alert.what, &words).await;
+        let posted = tell_owner && self.post_alert(key, alert.room, alert.what, &words).await;
         self.emit(if tell_owner && !posted {
             emit.for_owner()
         } else {
@@ -372,15 +407,17 @@ impl<R: Runtime> Lanes<R> {
 
     /// Posts an alert's words in the lane's room; false when the home room should get them instead.
     /// True once Discord confirmed the post, or when a [`REJECTED_IDLE`] post may have arrived.
-    async fn post_alert(&self, key: &str, what: &str, words: &str) -> bool {
-        let Ok((rec, _)) = self.load(key).await else {
-            return false;
+    async fn post_alert(&self, key: &str, room: AlertRoom, what: &str, words: &str) -> bool {
+        let room = match room {
+            AlertRoom::Current => {
+                let Ok((rec, _)) = self.load(key).await else {
+                    return false;
+                };
+                alert_room(&rec)
+            }
+            AlertRoom::Fixed(room) => room,
         };
-        // Startup notices belong in the home room until a fresh workspace has a session.
-        if rec.empty_kickoff_pending || rec.unbound_empty_open() {
-            return false;
-        }
-        let Some(room) = rec.room() else {
+        let Some(room) = room.as_deref() else {
             return false;
         };
         let text = words

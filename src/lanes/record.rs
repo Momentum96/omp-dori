@@ -91,7 +91,7 @@ pub(crate) struct Watch {
 pub(crate) struct GoalIdle {
     /// When the lane pass first saw it.
     pub(crate) since: i64,
-    /// Its alert was claimed or sent.
+    /// This stretch is covered: its alert was reserved or Continue asked us to wait quietly.
     pub(crate) told: bool,
 }
 

@@ -78,7 +78,8 @@ pub(super) struct Submission {
     /// Keep a submission made in Cataly's thread private even after a change of mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     quiet: bool,
-    /// The stretch the session has sat settled idle since a failed proof returned this work.
+    /// The first idle stretch after return. Continue consumes it silently; a failed proof
+    /// consumes it when its notice is reserved. Later turns belong to the active-goal watch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rejected_idle: Option<super::record::GoalIdle>,
 }
@@ -232,14 +233,26 @@ impl Record {
             .ok_or_else(|| "no submission for the current run".into())
     }
 
-    /// The idle stretch of work a failed proof returned; `None` unless the current run's latest
-    /// submission is that one. The owner's own Continue asks the session to wait.
-    pub(super) fn rejected_idle(&mut self) -> Option<&mut Option<super::record::GoalIdle>> {
+    fn returned(&mut self) -> Option<&mut Submission> {
         if self.state != State::Rejected {
             return None;
         }
-        let s = self.submission().ok()?;
-        (s.phase == Phase::Returned && !s.owner_continued()).then_some(&mut s.rejected_idle)
+        self.submission()
+            .ok()
+            .filter(|s| s.phase == Phase::Returned)
+    }
+
+    /// Only a failed proof, never the owner's Continue, can raise a rejected-idle notice.
+    pub(super) fn rejected_idle(&mut self) -> Option<&mut Option<super::record::GoalIdle>> {
+        let s = self.returned()?;
+        (!s.owner_continued()).then_some(&mut s.rejected_idle)
+    }
+
+    /// Continue asks the session to wait. Remember that wait, not a permanent exemption
+    /// from watching its goal: sending fresh instructions does not change the lane state.
+    pub(super) fn continued_idle(&mut self) -> Option<&mut Option<super::record::GoalIdle>> {
+        let s = self.returned()?;
+        s.owner_continued().then_some(&mut s.rejected_idle)
     }
 }
 
