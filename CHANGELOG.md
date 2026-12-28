@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- After failed checks and 15 minutes idle, Cataly tries to send at most one work
+  alert per submission, even across hub restarts. It stays quiet while waiting for
+  instructions after **Continue**. A new turn restores the usual active-goal alert
+  for each new idle stretch. Rolling back needs no migration, but an older hub
+  (including 0.3.1 and 0.3.2) can drop the optional alert marker when rewriting the
+  work record. The failed-submission alert may then repeat after you upgrade again.
+
 ## 0.3.2 (2026-12-28)
 
 - When chat or a work session recovers, Cataly now checks whether OMP recorded

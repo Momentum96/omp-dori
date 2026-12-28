@@ -78,6 +78,10 @@ pub(super) struct Submission {
     /// Keep a submission made in Cataly's thread private even after a change of mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     quiet: bool,
+    /// The first idle stretch after return. Continue consumes it silently; a failed proof
+    /// consumes it when its notice is reserved. Later turns belong to the active-goal watch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejected_idle: Option<super::record::GoalIdle>,
 }
 
 /// The checks' results for the lead, the work session and the close note: English marks.
@@ -146,7 +150,13 @@ impl Submission {
             attempt_room: None,
             receipt: None,
             quiet,
+            rejected_idle: None,
         }
+    }
+
+    /// The owner chose Continue; otherwise a returned submission failed its proof.
+    fn owner_continued(&self) -> bool {
+        self.results.iter().any(|o| o.signal == OWNER_REVIEW)
     }
 
     fn body(&self) -> String {
@@ -222,6 +232,28 @@ impl Record {
             .filter(|s| s.run == self.run_id)
             .ok_or_else(|| "no submission for the current run".into())
     }
+
+    fn returned(&mut self) -> Option<&mut Submission> {
+        if self.state != State::Rejected {
+            return None;
+        }
+        self.submission()
+            .ok()
+            .filter(|s| s.phase == Phase::Returned)
+    }
+
+    /// Only a failed proof, never the owner's Continue, can raise a rejected-idle notice.
+    pub(super) fn rejected_idle(&mut self) -> Option<&mut Option<super::record::GoalIdle>> {
+        let s = self.returned()?;
+        (!s.owner_continued()).then_some(&mut s.rejected_idle)
+    }
+
+    /// Continue asks the session to wait. Remember that wait, not a permanent exemption
+    /// from watching its goal: sending fresh instructions does not change the lane state.
+    pub(super) fn continued_idle(&mut self) -> Option<&mut Option<super::record::GoalIdle>> {
+        let s = self.returned()?;
+        s.owner_continued().then_some(&mut s.rejected_idle)
+    }
 }
 
 fn failure(signal: &str, detail: &str) -> Outcome {
@@ -280,6 +312,8 @@ impl<R: Runtime> Lanes<R> {
         rec.state = State::Claimed;
         rec.claim = None;
         rec.objection.clear();
+        // The lane pass does not look at a claimed lane, so an earlier stretch would outlive it.
+        rec.watch.goal_idle = None;
         let accepted = if rec.checks.is_empty() {
             "submitted"
         } else {
@@ -531,7 +565,7 @@ impl<R: Runtime> Lanes<R> {
         rev: super::Revision,
     ) -> Result<(), String> {
         let s = rec.submission()?;
-        let instruction = if s.results.iter().any(|o| o.signal == OWNER_REVIEW) {
+        let instruction = if s.owner_continued() {
             "[proof] The owner chose Continue without requesting a specific change. \
              Wait for the owner's instructions before doing more work or submitting again."
         } else {
@@ -920,8 +954,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proof_visibility_across_mode_changes_and_recovery() {
+    fn proof_record() -> Record {
         let config = crate::config::parse("").unwrap();
         let input = OpenInput {
             key: "proof".into(),
@@ -933,8 +966,34 @@ mod tests {
             ..OpenInput::default()
         };
         let valid = validate(&input, &config.lanes).unwrap();
-        let mut rec =
-            Lanes::<crate::host::headless::Headless>::build(&valid, &config, "run".into());
+        Lanes::<crate::host::headless::Headless>::build(&valid, &config, "run".into())
+    }
+
+    #[test]
+    fn only_a_current_failed_check_can_start_a_rejected_idle_notice() {
+        let mut rec = proof_record();
+        rec.state = State::Rejected;
+        let mut s = Submission::new(rec.run_id.clone(), "note", true);
+        s.phase = Phase::Returned;
+        s.results.push(failure("command", "failed"));
+        rec.submissions.push(s);
+        assert_eq!(rec.rejected_idle().as_deref(), Some(&None));
+
+        let mut continued = rec.clone();
+        continued.submission().unwrap().results = vec![failure(OWNER_REVIEW, "wait")];
+        assert!(continued.rejected_idle().is_none());
+        for state in [State::Claimed, State::Held, State::Closing, State::Closed] {
+            rec.state = state;
+            assert!(rec.rejected_idle().is_none());
+        }
+        rec.state = State::Rejected;
+        rec.run_id = "another run".into();
+        assert!(rec.rejected_idle().is_none());
+    }
+
+    #[test]
+    fn proof_visibility_across_mode_changes_and_recovery() {
+        let mut rec = proof_record();
         let original = Submission::new(rec.run_id.clone(), "note", false);
         let old = serde_json::to_value(&original).unwrap();
         assert!(old.get("quiet").is_none());

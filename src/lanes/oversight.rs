@@ -29,7 +29,7 @@ use crate::sys::{ErrorClass, now_ms};
 /// without either, such as a queued launch whose worker became ready.
 const BACKSTOP: Duration = Duration::from_mins(1);
 
-/// How long a session with an active goal may sit settled idle before the owner hears it stopped.
+/// How long an active goal or returned work may sit settled idle before the owner hears it stopped.
 const GOAL_IDLE_MS: i64 = 15 * 60 * 1000;
 
 /// Brief retries for a transient hold or event write failure during lane recovery.
@@ -643,39 +643,113 @@ impl<R: Runtime> Lanes<R> {
             self.dialogs(rec, &snap.dialogs).await;
         }
         self.check_answers(rec, &snap).await;
-        if matches!(rec.state, State::Running | State::Rejected) {
-            self.goal_idle(rec, &session).await;
+        if rec.state == State::Rejected
+            || (rec.state == State::Running
+                && (rec.watch.goal_idle.is_some()
+                    || (snap.settled_idle()
+                        && snap.dialogs.is_empty()
+                        && snap
+                            .goal
+                            .as_ref()
+                            .is_some_and(|g| g.status == GoalStatus::Active))))
+        {
+            self.idle_notice(&rec.key).await;
         }
     }
 
-    /// A session whose goal is active takes turns by itself; settled idle past
-    /// [`GOAL_IDLE_MS`] with nothing holding it, it has stopped, and the owner hears it once per
-    /// idle stretch. A dialog, an undelivered message or another goal status has its own notice.
-    async fn goal_idle(&self, rec: &Record, session: &R::Session) {
+    /// A resubmission or close may have overtaken the sweep. Reserve only the current
+    /// stretch under the lane turn; neither a busy lane nor Discord can hold up the pass.
+    async fn idle_notice(self: &Arc<Self>, key: &str) {
+        let Ok(turn) = super::turn_lock(&self.turns, key).try_lock_owned() else {
+            return;
+        };
+        let Ok((mut rec, rev)) = self.load(key).await else {
+            return;
+        };
+        if !matches!(rec.state, State::Running | State::Rejected)
+            || rec.lost.is_some()
+            || rec.intent.is_some()
+        {
+            return;
+        }
+        let Some(session) = self.session(key) else {
+            return;
+        };
+        let clear = self.undelivered(key).await == 0;
         let snap = session.snapshot();
-        let idle = snap.settled_idle()
-            && snap.dialogs.is_empty()
-            && snap.goal.as_ref().map(|g| g.status) == Some(GoalStatus::Active)
-            && self.undelivered(&rec.key).await == 0;
+        let idle = clear && snap.settled_idle() && snap.dialogs.is_empty();
         let now = now_ms();
-        let (stretch, alert) = goal_idle_step(rec.watch.goal_idle, idle, snap.turn_ended_ms, now);
-        if alert && let Some(GoalIdle { since, .. }) = stretch {
-            self.alert(
-                &rec.key,
+        let ended = snap.turn_ended_ms;
+        let watching = rec.watch.goal_idle.is_some();
+        // A returned submission owns just its first stretch, even if its goal is active.
+        // The proof message itself runs a turn, so date Continue's silent wait from the
+        // first settled observation, not the button press.
+        let returned = if let Some(slot) = rec.rejected_idle() {
+            Some((slot, true))
+        } else {
+            rec.continued_idle().map(|slot| (slot, false))
+        };
+        let (stored, next, alert, failed) = match returned {
+            Some((slot, failed)) if !slot.is_some_and(|s| s.told) => {
+                let (next, alert) = if failed {
+                    goal_idle_step(*slot, idle, ended, now)
+                } else {
+                    (
+                        idle.then_some(GoalIdle {
+                            since: now,
+                            told: true,
+                        }),
+                        false,
+                    )
+                };
+                (slot, next, alert, failed)
+            }
+            // Don't page again for the same wait. A later turn restores the normal
+            // goal watch, which may itself already have survived a restart.
+            Some((Some(covered), _))
+                if !watching && ended.is_none_or(|end| end <= covered.since) =>
+            {
+                return;
+            }
+            _ => {
+                let active = snap
+                    .goal
+                    .as_ref()
+                    .is_some_and(|g| g.status == GoalStatus::Active);
+                let (next, alert) = goal_idle_step(rec.watch.goal_idle, idle && active, ended, now);
+                (&mut rec.watch.goal_idle, next, alert, false)
+            }
+        };
+        if *stored == next {
+            return;
+        }
+        *stored = next;
+        if let Err(e) = self.save(&rec, Some(rev), None).await {
+            log::warn("idle state not saved", &[("lane", &key), ("error", &e)]);
+            return;
+        }
+        drop(turn);
+        if !alert {
+            return;
+        }
+        if failed {
+            self.post_idle_alert(
+                &rec,
+                super::alerts::REJECTED_IDLE,
+                "work idle for at least 15 minutes after failed checks".into(),
+            );
+        } else if let Some(GoalIdle { since, .. }) = next {
+            self.post_idle_alert(
+                &rec,
                 "goal idle",
-                &format!(
+                format!(
                     "session idle {} min with its goal active, no dialog open and no message \
                      undelivered; idle since {}. Next: answer it, re-brief it with work.send, or \
                      close it.",
                     (now - since) / 60_000,
                     crate::jobs::instant_text(since)
                 ),
-                true,
-            )
-            .await;
-        }
-        if stretch != rec.watch.goal_idle {
-            self.keep(&rec.key, |r| r.watch.goal_idle = stretch).await;
+            );
         }
     }
 
