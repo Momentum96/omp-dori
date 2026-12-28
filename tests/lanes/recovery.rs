@@ -1053,25 +1053,24 @@ fn idle_after_failed_check(hub: &TestHub, key: &str) -> Value {
     })
 }
 
-/// With the hub down, moves the start of the stored untold idle stretch back 15 minutes; returns
-/// the stretch as its notice must leave it.
-fn age_rejected_idle(hub: &TestHub, key: &str) -> Value {
+/// With the hub down, moves the start of the untold idle stretch stored at `path` back 15 minutes;
+/// returns the stretch as its notice must leave it.
+fn age_stretch(hub: &TestHub, key: &str, path: &str) -> Value {
     let since: i64 = db(hub)
         .query_row(
-            "UPDATE lanes SET record = json_set(record, '$.submissions[#-1].rejected_idle.since', \
-             json_extract(record, '$.submissions[#-1].rejected_idle.since') - 900000) \
-             WHERE key = ?1 AND json_extract(record, '$.submissions[#-1].rejected_idle.told') = 0 \
-             RETURNING json_extract(record, '$.submissions[#-1].rejected_idle.since')",
-            [key],
+            "UPDATE lanes SET record = json_set(record, ?2 || '.since', \
+             json_extract(record, ?2 || '.since') - 900000) \
+             WHERE key = ?1 AND json_extract(record, ?2 || '.told') = 0 \
+             RETURNING json_extract(record, ?2 || '.since')",
+            [key, path],
             |row| row.get(0),
         )
         .unwrap();
     json!({ "since": since, "told": true })
 }
 
-/// Work a failed check returned, idle for 15 minutes with its goal complete, is told to the owner
-/// once: hub restarts neither reset the wait nor repeat the notice, and a new submission that
-/// fails gets its own.
+const RETURNED_STRETCH: &str = "$.submissions[#-1].rejected_idle";
+
 #[test]
 fn idle_work_after_a_failed_check_is_told_once_per_submission_across_restarts() {
     let (mut hub, _) = lane_hub("");
@@ -1126,7 +1125,7 @@ fn idle_work_after_a_failed_check_is_told_once_per_submission_across_restarts() 
     hub.stop();
     assert!(alerts(&hub).is_empty(), "told before 15 minutes");
 
-    let aged = age_rejected_idle(&hub, "returned");
+    let aged = age_stretch(&hub, "returned", RETURNED_STRETCH);
     start(&mut hub);
     told(&hub, 1);
     assert_eq!(posts(), 1);
@@ -1155,9 +1154,99 @@ fn idle_work_after_a_failed_check_is_told_once_per_submission_across_restarts() 
     assert_ne!(second["id"], first["id"]);
     hub.stop();
     assert_eq!(alerts(&hub).len(), 1, "the new wait began already over");
-    age_rejected_idle(&hub, "returned");
+    age_stretch(&hub, "returned", RETURNED_STRETCH);
     start(&mut hub);
     told(&hub, 2);
     hub.stop();
     assert_eq!((alerts(&hub).len(), posts()), (2, 2));
+}
+
+/// Continue covers only the wait it starts: a later turn brings back the active-goal notice.
+/// Failed work inside an active goal is told once, as failed work.
+#[test]
+fn a_continued_wait_stays_quiet_until_a_later_turn_and_failed_goal_work_pages_once() {
+    let (mut hub, work) = lane_hub("");
+    let fake = owner_room(&hub);
+    // Any message ID after Discord's epoch; its thread shares it.
+    let thread = "900000000000000001";
+    fake.put(FakeDiscord::message(
+        CH,
+        900_000_000_000_000_001,
+        OWNER,
+        "start work",
+    ));
+    fake.start_thread(CH, thread, "cataly");
+    let failing = json!({ "checks": [{ "kind": "command", "argv": ["false"] }] });
+    let reviewed = json!({
+        "checks": [{ "kind": "owner", "text": "inspect the notes" }],
+        "thread": format!("discord:{thread}"),
+        "cwd": work,
+    });
+    let submit = |hub: &TestHub, key: &str| lane(hub, "submit", &json!({ "key": key })).unwrap();
+    let stored = |hub: &TestHub, key: &str| stored_record(hub, key);
+    let goal_alerts = |hub: &TestHub, key: &str| alerts_of(hub, key, "goal idle").len();
+    let failed_alerts = |hub: &TestHub, key: &str| alerts_of(hub, key, "rejected idle").len();
+    start(&mut hub);
+    // The pass reads lanes in key order: `failed`, `waiting`, then `witness`.
+    for (key, extra, goal) in [
+        ("failed", &failing, "active"),
+        ("waiting", &reviewed, "active"),
+        ("witness", &failing, "complete"),
+    ] {
+        open(&hub, key, extra);
+        set_goal_in_a_turn(&hub, &record(&hub, key), goal);
+        submit(&hub, key);
+    }
+    idle_after_failed_check(&hub, "failed");
+    idle_after_failed_check(&hub, "witness");
+    let card = fake.wait(WAIT, |f| {
+        f.bot_messages(thread).into_iter().find(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("inspect the notes"))
+                && m["components"].as_array().is_some_and(|c| !c.is_empty())
+        })
+    });
+    let proceed = card["components"][0]["components"][1]["custom_id"]
+        .as_str()
+        .unwrap();
+    fake.press(OWNER, thread, card["id"].as_str().unwrap(), proceed);
+    let covered = hub.until(Duration::from_secs(90), || {
+        let stretch = stored(&hub, "waiting")["submissions"][0]["rejected_idle"].clone();
+        (stretch["told"] == true).then_some(stretch)
+    });
+    hub.stop();
+    age_stretch(&hub, "failed", RETURNED_STRETCH);
+
+    start(&mut hub);
+    hub.until(WAIT, || (failed_alerts(&hub, "failed") == 1).then_some(()));
+    // A change to the witness's stretch proves a pass looked at the two lanes before it.
+    let before = idle_after_failed_check(&hub, "witness");
+    set_goal_in_a_turn(&hub, &record(&hub, "witness"), "complete");
+    hub.until(Duration::from_secs(90), || {
+        (stored(&hub, "witness")["submissions"][0]["rejected_idle"] != before["rejected_idle"])
+            .then_some(())
+    });
+    let waiting = stored(&hub, "waiting");
+    assert_eq!(waiting["submissions"][0]["rejected_idle"], covered);
+    assert!(waiting["watch"]["goal_idle"].is_null(), "{waiting}");
+    assert_eq!(
+        goal_alerts(&hub, "waiting") + failed_alerts(&hub, "waiting"),
+        0
+    );
+    assert_eq!(goal_alerts(&hub, "failed"), 0, "one notice for one wait");
+    let failed = stored(&hub, "failed");
+    assert!(failed["watch"]["goal_idle"].is_null(), "{failed}");
+    assert_eq!(failed_alerts(&hub, "failed"), 1);
+
+    set_goal_in_a_turn(&hub, &record(&hub, "waiting"), "active");
+    hub.until(Duration::from_secs(90), || {
+        (stored(&hub, "waiting")["watch"]["goal_idle"]["told"] == false).then_some(())
+    });
+    hub.stop();
+    age_stretch(&hub, "waiting", "$.watch.goal_idle");
+    start(&mut hub);
+    hub.until(WAIT, || (goal_alerts(&hub, "waiting") == 1).then_some(()));
+    assert_eq!(failed_alerts(&hub, "waiting"), 0);
+    hub.stop();
 }
