@@ -42,6 +42,7 @@ struct State {
     limited: u32,
     post_error: Option<String>,
     post_receipt_channel: Option<String>,
+    omit_post_echo: bool,
     history_hold: Option<watch::Receiver<bool>>,
     /// Channel -> (Slack error, remaining failures); None keeps failing until changed.
     read_errors: HashMap<String, (String, Option<usize>)>,
@@ -158,6 +159,10 @@ impl FakeSlack {
     /// Deliver normally but return a different conversation in the success receipt.
     pub fn report_next_post_in(&self, channel: &str) {
         self.state.lock().unwrap().post_receipt_channel = Some(channel.into());
+    }
+
+    pub fn omit_next_post_echo(&self) {
+        self.state.lock().unwrap().omit_post_echo = true;
     }
 
     /// Holds `conversations.history` responses, including retries, until explicitly released.
@@ -468,9 +473,13 @@ async fn answer(
                 m["thread_ts"] = json!(t);
             }
             let mut s = state.lock().unwrap();
-            s.history.entry(channel.into()).or_default().push(m);
             let reported = s.post_receipt_channel.take();
-            ok(json!({"channel": reported.as_deref().unwrap_or(channel), "ts": ts}))
+            let mut receipt = json!({"channel": reported.as_deref().unwrap_or(channel), "ts": ts});
+            if !std::mem::take(&mut s.omit_post_echo) {
+                receipt["message"] = m.clone();
+            }
+            s.history.entry(channel.into()).or_default().push(m);
+            ok(receipt)
         }
         "chat.update" | "reactions.add" | "reactions.remove" => ok(json!({})),
         "conversations.info" => ok(

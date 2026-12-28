@@ -339,10 +339,17 @@ async fn answer(
                     } else {
                         "supergroup"
                     };
-                    ok(json!({
+                    let mut sent = json!({
                         "message_id": id, "chat": {"id": body["chat_id"], "type": kind},
                         "text": body["text"]
-                    }))
+                    });
+                    if let Some(topic) = body.get("message_thread_id") {
+                        sent["is_topic_message"] = json!(true);
+                        sent["message_thread_id"] = topic.clone();
+                    } else if let Some(root) = body["reply_parameters"].get("message_id") {
+                        sent["message_thread_id"] = root.clone();
+                    }
+                    ok(sent)
                 }
             }
         }

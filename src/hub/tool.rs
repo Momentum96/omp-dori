@@ -397,7 +397,7 @@ async fn digest(hub: &Hub, input: &Value) -> Result<String, String> {
 }
 
 /// The longest answer accepted, in characters.
-const ANSWER_MAX: usize = 100_000;
+pub(super) const ANSWER_MAX: usize = 100_000;
 /// How long the bridge waits for an `answer` call: the messenger's post (at most
 /// [`crate::relay::intake::ANSWER_WAIT`]) with room to spare.
 const ANSWER_TIMEOUT_MS: u64 = 150_000;
@@ -527,7 +527,7 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
         .answer(
             room,
             message,
-            text,
+            crate::relay::intake::AnswerText::Plain(text.into()),
             to,
             files,
             restart_result,

@@ -8,6 +8,7 @@
 
 pub(crate) mod context;
 pub(crate) mod discord;
+pub(crate) mod guidance;
 pub(crate) mod http;
 pub(crate) mod intake;
 pub(crate) mod pipeline;

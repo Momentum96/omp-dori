@@ -258,7 +258,14 @@ impl Api {
             #[serde(skip_serializing_if = "Option::is_none")]
             parse_mode: Option<ParseMode>,
         }
-        let html = text::telegram_html(text);
+        // A preview is already escaped and fenced by the hub. Send it literally so
+        // the returned message can confirm every character without parsing markup.
+        let exact = super::guidance::exact(text);
+        let html = if exact {
+            None
+        } else {
+            text::telegram_html(text)
+        };
         let send = |formatted: Option<&str>| {
             let part = Part {
                 chat_id: chat,
@@ -287,6 +294,19 @@ impl Api {
             }
             outcome => outcome?,
         };
+        if exact {
+            let shown: Incoming<'_> = result(&response, Kind::Once)?;
+            let echo = shown
+                .text
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok());
+            if !shown.in_room(chat, topic) || echo.as_deref() != Some(text) {
+                return Err(ApiError::unreadable(
+                    "Telegram returned different guidance text or room",
+                    None,
+                    Kind::Once,
+                ));
+            }
+        }
         Self::sent_id(&response)
     }
 
@@ -548,6 +568,11 @@ struct Incoming<'a> {
     caption: Option<&'a RawValue>,
     #[serde(default, deserialize_with = "present")]
     forward_origin: bool,
+    #[serde(default, deserialize_with = "reference")]
+    external_reply: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "reference")]
+    reply_to_story: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "reference")]
     reply_to_message: Option<&'a RawValue>,
     entities: Option<&'a RawValue>,
     caption_entities: Option<&'a RawValue>,
@@ -566,6 +591,11 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     IgnoredAny::deserialize(d).map(|_| true)
 }
 
+// A malformed (even null) explicit reference must not become an implicit answer.
+fn reference<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(d).map(Some)
+}
+
 impl Incoming<'_> {
     fn owner_wrote(&self, owner: i64) -> bool {
         self.from
@@ -579,6 +609,12 @@ impl Incoming<'_> {
             return self.message_thread_id;
         }
         (self.chat.is_forum == Some(true)).then_some(1)
+    }
+
+    fn in_room(&self, chat: i64, topic: Option<i64>) -> bool {
+        self.chat.id == chat
+            && self.topic() == topic
+            && (self.is_topic_message != Some(true) || topic.is_some_and(|t| t > 0))
     }
 
     /// First attachment only (TELE req. 27). Older files can lack the
@@ -708,18 +744,29 @@ fn normalise(row: &QueueRow, owner: i64) -> Result<Inbound, String> {
     #[derive(Deserialize)]
     struct Reply {
         message_id: i64,
+        chat: Option<ReplyChat>,
         text: Option<String>,
         caption: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct ReplyChat {
+        id: i64,
     }
     let Queued { kind, message: m } =
         serde_json::from_str(&row.raw).map_err(|_| "unreadable Telegram message")?;
     let edit = kind == Some("edit") || m.edit_date.is_some();
     let id = m.message_id;
     let mut data = Vec::new();
-    // A reply to the topic's own root is no reply (TELE req. 26).
-    let reply_to = m
+    let reply = m
         .reply_to_message
         .and_then(|r| serde_json::from_str::<Reply>(r.get()).ok())
+        .filter(|r| r.message_id > 0 && r.chat.as_ref().is_none_or(|c| c.id == m.chat.id));
+    let unresolved = m.external_reply.is_some()
+        || m.reply_to_story.is_some()
+        || (m.reply_to_message.is_some() && reply.is_none());
+    // Telegram attaches the local topic root even to ordinary messages (TELE req. 26).
+    let reply_to = reply
+        .filter(|_| !unresolved)
         .filter(|r| Some(r.message_id) != m.topic().filter(|t| *t > 1))
         .map(|r| {
             let quoted = r.text.or(r.caption).unwrap_or_default();
@@ -745,7 +792,10 @@ fn normalise(row: &QueueRow, owner: i64) -> Result<Inbound, String> {
     if edit {
         data.push(format!("this edits the owner's earlier message {id}"));
     }
-    let (control_start, citation_only) = if m.forward_origin || edit {
+    // Private topics have no separate reply destination in this relay. Their
+    // words still reach the lead, but cannot authorize a control in the parent DM.
+    let same_room = room_of(&row.room).is_some_and(|(chat, topic)| m.in_room(chat, topic));
+    let (control_start, citation_only) = if m.forward_origin || edit || !same_room {
         (None, None)
     } else {
         match authored(&text, entities) {
@@ -754,7 +804,7 @@ fn normalise(row: &QueueRow, owner: i64) -> Result<Inbound, String> {
             None => (None, None),
         }
     };
-    let plain = reply_to.is_none() && !m.forward_origin && attachments.is_empty();
+    let plain = !unresolved && reply_to.is_none() && !m.forward_origin && attachments.is_empty();
     let stable = format!("{}|{}|{:?}", row.message, text, attachments);
     Ok(Inbound {
         room: row.room.clone(),
@@ -1445,6 +1495,74 @@ mod tests {
             blocks += usize::from(html.contains("<pre><code class=\"language-rust\">let x"));
         }
         assert!(blocks >= 2, "the block goes on as code in the next part");
+    }
+
+    #[test]
+    fn guidance_receipts_distinguish_a_general_reply_root_from_a_topic() {
+        let forum = json!({"id":-100,"type":"supergroup","is_forum":true});
+        for (extra, expected) in [
+            (json!({"message_thread_id":5}), Some(1)),
+            (
+                json!({"message_thread_id":5,"is_topic_message":true}),
+                Some(5),
+            ),
+            (json!({"is_topic_message":true}), None),
+        ] {
+            let raw = msg(&forum, 7, &extra).to_string();
+            let shown: Incoming<'_> = serde_json::from_str(&raw).unwrap();
+            assert_eq!(shown.in_room(-100, Some(1)), expected == Some(1));
+            assert_eq!(shown.in_room(-100, Some(5)), expected == Some(5));
+            assert!(!shown.in_room(-200, expected));
+            assert!(!shown.in_room(-100, None));
+        }
+    }
+
+    #[test]
+    fn guidance_requires_the_actual_dm_and_a_local_or_implicit_reply() {
+        let dm = json!({"id":7,"type":"private"});
+        let receive = |extra: &Value, text: &str| {
+            let mut m = msg(&dm, 7, extra);
+            m["text"] = json!(text);
+            let row = QueueRow {
+                room: "7".into(),
+                message: "10".into(),
+                seq: 10,
+                parent: None,
+                position_at: 0,
+                raw: json!({"message":m}).to_string(),
+                created_ms: 0,
+            };
+            let open = crate::relay::guidance::Invitations::default();
+            open.posted("7", Some("3".into()), 500);
+            let inbound = normalise(&row, 7).unwrap();
+            open.received(&inbound);
+            (open.invited("7", "10", 1001), inbound)
+        };
+        for extra in [
+            json!({}),
+            json!({"message_thread_id":3,"reply_to_message":{"message_id":3,"chat":dm}}),
+        ] {
+            assert!(receive(&extra, "yes, show me").0, "{extra}");
+        }
+        let private_topic = json!({"message_thread_id":3,"is_topic_message":true});
+        for extra in [
+            json!({"external_reply":{"origin":{"type":"user"}}}),
+            json!({"reply_to_story":{"id":3}}),
+            json!({"reply_to_message":null}),
+            json!({"reply_to_message":{}}),
+            json!({"reply_to_message":{"message_id":3,"chat":{"id":8}}}),
+            json!({"reply_to_message":{"message_id":4}}),
+            private_topic.clone(),
+        ] {
+            assert!(!receive(&extra, "yes, show me").0, "{extra}");
+        }
+        for text in ["show guidance here", "approve guidance 1234 1"] {
+            let (_, inbound) = receive(&private_topic, text);
+            assert_eq!(inbound.text, text);
+            assert_eq!(inbound.control_text(), None);
+            assert_eq!(inbound.citation_only, None);
+            assert_eq!(receive(&json!({}), text).1.control_text(), Some(text));
+        }
     }
 
     #[test]
