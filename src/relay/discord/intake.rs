@@ -1798,6 +1798,12 @@ impl<T: Runtime> Intake<T> {
                         self.flag(true).await;
                         return false;
                     }
+                    Ok(_) if message == room => {
+                        let mut scope = self.scope();
+                        if scope.first_snapshots.get(&room) == Some(&(room.seq()..=room.seq())) {
+                            scope.first_snapshots.remove(&room);
+                        }
+                    }
                     Ok(_) => {}
                 }
             }
@@ -1872,20 +1878,40 @@ impl<T: Runtime> Intake<T> {
             }
             fresh
         };
-        if fresh
-            && let Err(e) = self
-                .write(RelayWrite::Baseline {
-                    relay: NAME.into(),
-                    room: thread.to_string(),
-                    position: thread.seq().max(Snowflake::at_ms(self.started_ms)),
-                    parent: Some(parent.to_string()),
-                })
-                .await
+        if !fresh {
+            return;
+        }
+        match self
+            .write(RelayWrite::Baseline {
+                relay: NAME.into(),
+                room: thread.to_string(),
+                position: thread.seq().max(Snowflake::at_ms(self.started_ms)),
+                parent: Some(parent.to_string()),
+            })
+            .await
         {
-            log::warn("Discord thread baseline not saved", &[("error", &e)]);
-            self.shared.set(|h| h.last_error = Some(e));
-            self.flag(true).await;
-            self.wake.notify_one();
+            // THREAD_CREATE also announces existing threads the bot can now see.
+            Ok(RelayDone::NewBaseline(id))
+                if id == thread.seq()
+                    && kind == "THREAD_CREATE"
+                    && data["newly_created"] == true =>
+            {
+                let mut scope = self.scope();
+                if scope
+                    .listed
+                    .get(&parent)
+                    .is_some_and(|p| p.forum() && p.added_after.is_none_or(|after| id > after))
+                {
+                    scope.first_snapshots.insert(thread, id..=id);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn("Discord thread baseline not saved", &[("error", &e)]);
+                self.shared.set(|h| h.last_error = Some(e));
+                self.flag(true).await;
+                self.wake.notify_one();
+            }
         }
     }
 

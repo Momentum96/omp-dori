@@ -827,6 +827,140 @@ fn a_new_watch_catches_up_its_active_threads_from_the_reload() {
     assert!(hub.stop().success());
 }
 
+/// Only a forum or media starter shares the ID of its own thread. In a thread
+/// opened from a message that ID belongs to the original in the parent.
+#[test]
+fn a_live_thread_delivers_each_owner_message_once_in_either_order() {
+    for (kind, linked) in [(15, false), (16, false), (0, true), (0, false)] {
+        for thread_first in [true, false] {
+            live_thread_order(kind, linked, thread_first);
+        }
+    }
+}
+
+fn live_thread_order(kind: u64, linked: bool, thread_first: bool) {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH, NEW], "");
+    fake.channel(NEW, kind, None);
+    hub.start();
+    intake_ready(&hub);
+    let thread = fresh(101);
+    let room = thread.to_string();
+    let mut messages = Vec::new();
+    let mut create = if linked {
+        let parent = FakeDiscord::message(NEW, thread, OWNER, "original");
+        fake.put(parent.clone());
+        messages.push(parent);
+        let create = fake.start_thread_unseen(NEW, &room, OWNER);
+        // Discord's reference-only starter is not another owner request.
+        messages.push(json!({
+            "id": (thread + 1).to_string(), "channel_id": room, "type": 21,
+            "message_reference": {"message_id": room, "channel_id": NEW, "guild_id": GUILD}
+        }));
+        create
+    } else {
+        fake.thread(&room, NEW);
+        json!({"id": room, "type": 11, "guild_id": GUILD, "parent_id": NEW})
+    };
+    create["newly_created"] = json!(true);
+    let first = if kind == 0 { thread + 2 } else { thread };
+    let original = FakeDiscord::message(&room, first, OWNER, "first in thread");
+    messages.push(original.clone());
+    for message in &messages {
+        if message["channel_id"] == room {
+            fake.put(message.clone());
+        }
+    }
+    if thread_first {
+        fake.gw(Gw::Dispatch("THREAD_CREATE", create.clone()));
+    }
+    for message in messages {
+        fake.gw(Gw::Dispatch("MESSAGE_CREATE", message));
+    }
+    if !thread_first {
+        fake.gw(Gw::Dispatch("THREAD_CREATE", create));
+    }
+    if first == thread {
+        // Redelivery after the first response must not repeat the prompt.
+        answered(&fake, &room, first);
+        fake.gw(Gw::Dispatch("MESSAGE_CREATE", original));
+    }
+    dispatch_barrier(&fake);
+    let barrier = fresh(9999);
+    fake.say(FakeDiscord::message(&room, barrier, OWNER, "barrier"));
+    answered(&fake, &room, barrier);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let delivered = hub.until(WAIT, || {
+        let ids = deliveries_in(&db, &room);
+        ids.contains(&barrier).then_some(ids)
+    });
+    assert_eq!(
+        delivered,
+        [first, barrier],
+        "kind={kind} linked={linked} thread_first={thread_first}"
+    );
+    if linked {
+        hub.until(WAIT, || (deliveries_in(&db, NEW) == [thread]).then_some(()));
+    }
+    assert!(hub.stop().success());
+    // Count the actual inputs: one response can cover joined requests.
+    let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();
+    assert_eq!(prompts.matches("first in thread").count(), 1);
+}
+
+/// A creation event on its own is not durable evidence of an unhandled post.
+#[test]
+fn a_forum_creation_does_not_reopen_a_saved_position_after_restart() {
+    forum_starter_excluded(true);
+}
+
+#[test]
+fn rediscovering_an_existing_forum_post_does_not_run_its_starter() {
+    forum_starter_excluded(false);
+}
+
+fn forum_starter_excluded(restart: bool) {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH, NEW], "");
+    fake.channel(NEW, 15, None);
+    hub.start();
+    intake_ready(&hub);
+    let id = fresh(23);
+    let room = id.to_string();
+    fake.thread(&room, NEW);
+    let mut create = json!({"id": room, "parent_id": NEW, "type": 11});
+    let first = FakeDiscord::message(&room, id, OWNER, "late starter");
+    if restart {
+        create["newly_created"] = json!(true);
+    } else {
+        // An existing post becoming visible has no newly_created flag.
+        fake.put(first.clone());
+    }
+    fake.gw(Gw::Dispatch("THREAD_CREATE", create));
+    dispatch_barrier(&fake);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let saved = db
+        .query_row(
+            "SELECT position FROM positions WHERE relay = 'discord' AND room = ?1",
+            [&room],
+            snowflake,
+        )
+        .unwrap();
+    assert_eq!(saved, id);
+    if restart {
+        assert!(hub.stop().success());
+        hub.start();
+        intake_ready(&hub);
+        fake.put(first.clone());
+    }
+    fake.gw(Gw::Dispatch("MESSAGE_CREATE", first));
+    let next = fresh(24);
+    fake.say(FakeDiscord::message(&room, next, OWNER, "next post"));
+    answered(&fake, &room, next);
+    assert!(hub.stop().success());
+    assert_eq!(deliveries_in(&db, &room), [next]);
+}
+
 /// A forum post created during a reload has the same ID as its thread. The
 /// older post also has a matching ID, but predates this watch.
 #[test]
@@ -1210,12 +1344,16 @@ fn snowflake(row: &rusqlite::Row<'_>) -> rusqlite::Result<u64> {
 }
 
 fn thread_deliveries(db: &rusqlite::Connection) -> Vec<u64> {
+    deliveries_in(db, THIRD)
+}
+
+fn deliveries_in(db: &rusqlite::Connection, room: &str) -> Vec<u64> {
     db.prepare(
         "SELECT seq FROM handoffs WHERE relay = 'discord' AND room = ?1 \
          AND state = 'delivered' ORDER BY rowid",
     )
     .unwrap()
-    .query_map([THIRD], snowflake)
+    .query_map([room], snowflake)
     .unwrap()
     .collect::<Result<_, _>>()
     .unwrap()

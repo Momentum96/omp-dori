@@ -206,9 +206,11 @@ operator who configures the daemon (in practice the same person).
     not just an ID or history entry. It never rewinds the position or reopens a saved cursor.
     For a newly watched forum or media channel, a baseline set to the thread ID after the watch
     boundary admits only the matching live starter at that ID, never a pre-watch message.
-    Threads that appear later begin at whichever is newer: the thread's own ID (its creation time) or a
-    start-up mark derived from the daemon's start time. Messages in a thread created while the
-    daemon runs are therefore never skipped, and messages from before start-up are never replayed.
+    Threads that appear later begin at whichever is newer: the thread's own ID (its creation time)
+    or a start-up mark derived from the daemon's start time. When `THREAD_CREATE` with
+    `newly_created: true` inserts the thread ID as the initial position for a watched forum or
+    media post, the matching live starter can still enter the queue once. Rediscovery and restart
+    do not grant this exception.
 34. A catch-up read that fails with 429, a 5xx status or a network error is retried with backoff
     starting at 2 s, doubling to 30 s. An out-of-order page keeps only that conversation waiting
     for a valid read. A 401 stops intake and reports it.
