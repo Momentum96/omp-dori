@@ -706,7 +706,8 @@ impl<T: Runtime> Core<T> {
             });
         }
         for control in &controls {
-            // These receipts are already written, not requests to look up in the lead transcript.
+            // Both intakes already use the fast tick while controls_posting is nonempty.
+            // A definite refusal ends the receipt; it never repeats the command.
             let _ = self
                 .post_parts(control, &control.message, false, None)
                 .await?;
@@ -757,7 +758,8 @@ impl<T: Runtime> Core<T> {
                 });
             }
         }
-        // Preserve outbox insertion order between follow-ups of the same request.
+        // Both queries use the original hand-off's clock and sequence. A stable
+        // sort keeps its answer first, then its reports in outbox insertion order.
         deliveries.sort_by_key(|(h, _, _)| (h.created_ms, h.seq));
         let mut held = HashSet::new();
         let mut next = None;
@@ -1320,9 +1322,9 @@ impl<T: Runtime> Core<T> {
             let _try = self.tries.read().await;
             let outcome = self.post_part(h, source, part, target, moved).await?;
             if proposal
-                && !matches!(
+                && matches!(
                     outcome,
-                    Some(PartOutcome::Posted { .. } | PartOutcome::SourceGone)
+                    None | Some(PartOutcome::Rejected(_) | PartOutcome::Closed(_))
                 )
             {
                 self.abandon_delivery(h, source).await?;
@@ -1361,26 +1363,22 @@ impl<T: Runtime> Core<T> {
                     return Ok(true);
                 }
                 PartOutcome::Rejected(why) | PartOutcome::Closed(why) if control => {
-                    // The transport's bounded attempt ended without creating a message.
-                    // The control has already finished; its receipt must not retry every round.
-                    log::warn(
-                        "control receipt not posted; dropped",
-                        &[
-                            ("relay", &self.name),
-                            ("room", &h.room),
-                            ("message", &h.message),
-                            ("reason", &why),
-                        ],
-                    );
+                    self.warn_part(h, part, "control receipt not posted; dropped", &why);
                     self.drop_answer(&h.room, source).await?;
                     return Ok(true);
                 }
-                PartOutcome::Uncertain(why) if part.uncertain || !self.post.repeatable => {
-                    // No safe replay, or the one durable retry already ended without a receipt.
-                    self.record_uncertain_answer(h, source, part, &why).await?;
+                PartOutcome::Uncertain(why)
+                    if proposal || part.uncertain || !self.post.repeatable =>
+                {
+                    self.warn_part(h, part, "answer part uncertain; not posted again", &why);
                     in_doubt |= part.turn == 0;
+                    // The pre-send pin records the doubt. Only the live call may
+                    // finish untried parts of a first proposal before retiring it.
+                    if !proposal {
+                        self.abandon_delivery(h, source).await?;
+                    }
                     if source != h.message {
-                        return Ok(true);
+                        break;
                     }
                 }
                 PartOutcome::Rejected(why)
@@ -1390,6 +1388,9 @@ impl<T: Runtime> Core<T> {
                     return Ok(false);
                 }
             }
+        }
+        if proposal && in_doubt {
+            self.abandon_delivery(h, source).await?;
         }
         Ok(true)
     }
@@ -3959,27 +3960,21 @@ impl<T: Runtime> Core<T> {
         Ok(())
     }
 
-    /// A follow-up has no hand-off of its own; end its parts so neither a handling round nor a
-    /// repeated call can replay them. An answer keeps only its never-tried parts pending.
-    async fn record_uncertain_answer(
-        &self,
-        h: &HandoffRow,
-        source: &str,
-        part: &PartRow,
-        why: &str,
-    ) -> Result<(), String> {
+    fn warn_part(&self, h: &HandoffRow, part: &PartRow, message: &str, why: &str) {
         log::warn(
-            "answer part uncertain; not posted again",
+            message,
             &[
                 ("relay", &self.name),
+                ("room", &h.room),
                 ("message", &h.message),
                 ("part", &part.idx),
                 ("reason", &why),
             ],
         );
-        self.abandon_delivery(h, source).await
     }
 
+    /// A follow-up has no hand-off of its own. End its parts so neither a handling
+    /// round nor a repeated call can replay them. Only ordinary answers keep a tail.
     async fn abandon_delivery(&self, h: &HandoffRow, source: &str) -> Result<(), String> {
         if source != h.message {
             return self.drop_answer(&h.room, source).await;
