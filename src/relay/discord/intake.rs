@@ -1122,9 +1122,10 @@ impl<T: Runtime> Intake<T> {
         let mut turn = LeadTurn::Unknown;
         let mut typed = None;
         let end = loop {
-            if let Err(stop) = self.round(turn).await {
-                break stop;
-            }
+            let retry = match self.round(turn).await {
+                Ok(retry) => retry,
+                Err(stop) => break stop,
+            };
             self.typing(turn, &mut typed).await;
             let typing = self.typing_wait(turn, typed);
             let mut tick = if typing.is_some() || self.busy().await {
@@ -1133,6 +1134,9 @@ impl<T: Runtime> Intake<T> {
                 IDLE_TICK
             };
             if let Some((_, at)) = self.scope().next_probe() {
+                tick = tick.min(at.saturating_duration_since(Instant::now()));
+            }
+            if let Some(at) = retry {
                 tick = tick.min(at.saturating_duration_since(Instant::now()));
             }
             self.shared.set(|h| h.last_round_ms = Some(now_ms()));
@@ -1215,7 +1219,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// The handling round: catch-up when owed, the queue, answers and questions.
-    async fn round(self: &Arc<Self>, turn: LeadTurn) -> Result<(), Stop> {
+    async fn round(self: &Arc<Self>, turn: LeadTurn) -> Result<Option<Instant>, Stop> {
         self.retry_watch().await?;
         if self.catch_up_pending()
             || self
@@ -1233,11 +1237,16 @@ impl<T: Runtime> Intake<T> {
             log::warn("Discord queue not drained", &[("error", &e)]);
         }
         self.pipeline.lead_answers(&self.shared).await;
-        if let Err(e) = self.pipeline.answers(turn == LeadTurn::Ended).await {
-            log::warn("Discord answers not posted", &[("error", &e)]);
-        }
+        let retry = self
+            .pipeline
+            .answers(turn == LeadTurn::Ended)
+            .await
+            .unwrap_or_else(|e| {
+                log::warn("Discord answers not posted", &[("error", &e)]);
+                Some(Instant::now() + TICK)
+            });
         self.sync_cards().await;
-        Ok(())
+        Ok(retry)
     }
 
     /// How long until typing shows again: `None` when no turn runs or the turn is past

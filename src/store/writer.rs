@@ -749,10 +749,11 @@ fn recover(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Recovery> {
 
 fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     super::host::maintain(tx, now)?;
-    super::relay::maintain(tx, now)?;
     let pruned =
         "FROM events WHERE at_ms < ?1 AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?2";
     let cutoff = (now - EVENT_KEEP_MS, EVENT_KEEP_MIN);
+    super::relay::expire_progress(tx, pruned, cutoff)?;
+    super::relay::maintain(tx, now)?;
     let mut files = tx
         .prepare(&format!(
             "SELECT body_path {pruned} AND body_path IS NOT NULL"

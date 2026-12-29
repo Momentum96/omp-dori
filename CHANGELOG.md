@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- Cataly automatically retries missed follow-ups, including final timer and
+  promise replies, when the messenger definitely did not accept them. This
+  includes pending replies from before the upgrade, but not uncertain deliveries
+  or marked progress updates for timers and promises.
 
 - If a session's inbox keeps refusing a timer, promise reminder or other once-only
   event, Cataly retries it across restarts without holding up later events.

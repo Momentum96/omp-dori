@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, RwLock, watch};
@@ -37,9 +37,10 @@ use crate::store::Store;
 use crate::store::lead::{LeadWrite, OwnerAdmission, SuperkitSource};
 use crate::store::relay::{
     Arrived, FINAL_SUFFIX, HandoffRow, OWED_WINDOW_MS, OwnerWords, PROGRESS_SUFFIX, PartRow,
-    QueueKey, QueueRow, RESTART_RESULT_SUFFIX, Recall, RelayDone, RelayWrite, STOP_TARGET,
+    QueueKey, QueueRow, RESTART_RESULT_SUFFIX, Recall, RelayDone, RelayWrite, Report, STOP_TARGET,
     SUPERKIT_TARGET, done_mark,
 };
+use crate::sys::backoff::Backoff;
 use crate::sys::latency::Latency;
 use crate::sys::{now_ms, secrets};
 
@@ -67,12 +68,21 @@ pub(crate) fn promise_outbox(suffix: &str) -> bool {
         .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// Candidate independent source. The store also checks receipts, proposal headers
+/// and retained occurrence IDs for unmarked progress from earlier writers.
+pub(crate) fn follow_up_outbox(suffix: &str) -> bool {
+    suffix
+        .strip_prefix(PROMISE_OUTBOX)
+        .or_else(|| suffix.strip_prefix('~'))
+        .is_some_and(|hash| hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn outbox_hash(said: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, said.as_bytes());
     crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default())
 }
 
-pub(super) fn occurrence_suffix(id: &str, progress: bool) -> String {
+pub(crate) fn occurrence_suffix(id: &str, progress: bool) -> String {
     let (marker, kind) = if progress {
         (OCCURRENCE_PROGRESS, "occurrence-progress")
     } else {
@@ -333,6 +343,21 @@ struct Delivery {
     target: Option<Target>,
     stuck: bool,
     stored: Option<Instant>,
+    retry: Option<(Instant, Backoff)>,
+}
+
+impl Delivery {
+    // Timing only paces attempts. The durable part states decide whether a retry is safe.
+    fn defer_follow_up(&mut self, now: Instant) -> Instant {
+        let (due, backoff) = self.retry.get_or_insert_with(|| {
+            (
+                now,
+                Backoff::new(super::intake::TICK, Duration::from_mins(5)),
+            )
+        });
+        *due = now + backoff.next_delay();
+        *due
+    }
 }
 
 /// What changed during this posting pass. The destination pin is overwritten on the next
@@ -477,8 +502,9 @@ pub(crate) struct Core<T: Runtime> {
     done_failed: AtomicBool,
     /// Requests whose done mark is being added, so it is added once.
     marking: Mutex<HashSet<Key>>,
-    /// The done marks owed from before this run were looked for.
-    swept: AtomicBool,
+    /// Pending unmarked progress found by the start-of-intake recovery sweep.
+    /// This writer only creates marked occurrence progress.
+    legacy_progress: OnceLock<HashSet<Key>>,
     /// Live messages not handed off yet.
     live: Mutex<LiveMessages>,
     /// The hub's stop: once raised, no new try of a part starts.
@@ -531,7 +557,7 @@ impl<T: Runtime> Core<T> {
             seen_failed: AtomicBool::new(false),
             done_failed: AtomicBool::new(false),
             marking: Mutex::default(),
-            swept: AtomicBool::new(false),
+            legacy_progress: OnceLock::new(),
             live: Mutex::default(),
             wake_latency: shared.wake_latency.clone(),
             answer_latency: shared.answer.clone(),
@@ -628,22 +654,13 @@ impl<T: Runtime> Core<T> {
     /// Reads finished answers from the lead's session file and posts them (DISC-OUT req. 21-28),
     /// and after each answer the final text of every later turn OMP started by itself.
     /// `turn_over` is true when the lead's last turn ended and nothing started since, which the
-    /// idle readback may not show yet ([`Core::store_answers`]).
-    pub(super) async fn answers(self: &Arc<Self>, turn_over: bool) -> Result<(), String> {
+    /// idle readback may not show yet ([`Core::store_answers`]). Returns the next
+    /// retry due at the head of any conversation, so intake need not read the outbox again.
+    pub(super) async fn answers(
+        self: &Arc<Self>,
+        turn_over: bool,
+    ) -> Result<Option<Instant>, String> {
         let relay = self.name;
-        let reports = self
-            .store
-            .read(move |r| r.report_pending(relay))
-            .await
-            .map_err(|e| e.to_string())?;
-        for (h, source, final_report) in reports {
-            if matches!(h.answer.as_str(), "posting" | "posted" | "dropped") {
-                self.drop_answer(&h.room, &source).await?;
-            } else {
-                self.post_parts(&h, &source, final_report, &mut None)
-                    .await?;
-            }
-        }
         let warnings = relay == crate::relay::discord::intake::NAME
             && !self.marking_failed.load(Ordering::Acquire);
         let (controls, failed) = self
@@ -673,37 +690,79 @@ impl<T: Runtime> Core<T> {
         }
         for control in &controls {
             // These receipts are already written, not requests to look up in the lead transcript.
-            self.post_parts(control, &control.message, false, &mut None)
+            let _ = self
+                .post_parts(control, &control.message, false, None)
                 .await?;
         }
-        if let Some(restart_results) = self.store_answers(turn_over).await? {
-            self.post_answers(&restart_results).await?;
-        }
-        Ok(())
+        let posting = self.store_answers(turn_over).await?;
+        self.post_answers(posting).await
     }
 
     /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).
     /// A pending delivery holds later retries in its conversation, including restart results.
     /// Use the request room: a thread fallback or a moved reply does not change that order.
-    async fn post_answers(self: &Arc<Self>, restart_results: &[HandoffRow]) -> Result<(), String> {
-        let (posting, restart_sources) = self.posting(restart_results).await?;
-        let deliveries = posting.iter().map(|h| (h, h.message.as_str())).chain(
-            restart_results
-                .iter()
-                .zip(restart_sources.iter().map(String::as_str)),
-        );
+    async fn post_answers(self: &Arc<Self>, posting: bool) -> Result<Option<Instant>, String> {
+        let relay = self.name;
+        let (answers, reports) = self
+            .store
+            .read(move |r| {
+                let answers = if posting {
+                    r.answers_posting(relay)?
+                } else {
+                    Vec::new()
+                };
+                Ok((answers, r.report_pending(relay)?))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let legacy = self.legacy_progress.get();
+        let mut deliveries: Vec<_> = answers
+            .iter()
+            .map(|h| (h, &h.message, Report::Answer))
+            .chain(reports.iter().map(|(h, s, kind)| (h, s, *kind)))
+            .filter(|(h, source, kind)| {
+                *kind != Report::FollowUp
+                    || legacy.is_some_and(|keys| {
+                        keys.is_empty() || !keys.contains(&(h.room.clone(), (*source).clone()))
+                    })
+            })
+            .collect();
+        {
+            let mut cached = self.deliveries();
+            if !cached.is_empty() {
+                let still = deliveries.iter().map(|(h, s, _)| (&h.room, *s)).collect();
+                keep_only(&mut cached, &still);
+                cached.retain(|(room, source), d| {
+                    d.retry.is_none() || still.contains(&(room, source))
+                });
+            }
+        }
+        // Preserve outbox insertion order between follow-ups of the same request.
+        deliveries.sort_by_key(|(h, _, _)| (h.created_ms, h.seq));
         let mut held = HashSet::new();
-        for (h, source) in deliveries {
+        let mut next = None;
+        for (h, source, report) in deliveries {
             if *self.stop.borrow() {
                 break;
             }
-            let conversation = (&h.target, &h.room);
-            if !held.contains(&conversation) && !self.post_parts(h, source, true, &mut None).await?
+            if h.answer == "dropped"
+                || (matches!(report, Report::Progress | Report::Final)
+                    && matches!(h.answer.as_str(), "posting" | "posted"))
             {
+                self.drop_answer(&h.room, source).await?;
+                continue;
+            }
+            let conversation = (&h.target, &h.room);
+            if held.contains(&conversation) {
+                continue;
+            }
+            let settles = matches!(report, Report::Answer | Report::Final);
+            if let Some(due) = self.post_parts(h, source, settles, None).await? {
                 held.insert(conversation);
+                next = Some(next.map_or(due, |at: Instant| at.min(due)));
             }
         }
-        Ok(())
+        Ok(next)
     }
 
     /// Takes the answers the lead gave with its tool and tells it each outcome (DISC-OUT req. 21).
@@ -891,7 +950,7 @@ impl<T: Runtime> Core<T> {
         };
         let mut moved = None;
         let result = match self
-            .post_parts(&posting, &posting.message, true, &mut moved)
+            .post_parts(&posting, &posting.message, true, Some(&mut moved))
             .await
         {
             Ok(_) => {
@@ -925,10 +984,13 @@ impl<T: Runtime> Core<T> {
         };
         let mut moved = None;
         let result = match self
-            .post_parts(&posting, &source, answers, &mut moved)
+            .post_parts(&posting, &source, answers, Some(&mut moved))
             .await
         {
-            Ok(_) => self.follow_up_outcome(&posting, &source).await,
+            Ok(_) => {
+                self.follow_up_outcome(&posting, &source, answer.progress)
+                    .await
+            }
             Err(why) => Err(why),
         };
         RoomMove::report(moved, &posting.room, result)
@@ -1100,8 +1162,8 @@ impl<T: Runtime> Core<T> {
     }
 
     /// Posts the pending parts of one answer to `h` in order: the answer itself (`source` is its
-    /// message) or a follow-up (its own source); `false` when it stopped on a failure. The
-    /// caller keeps the move even if a later outbox write fails. The
+    /// message) or a follow-up (its own source). Returns the next retry time if still pending.
+    /// An immediate tool call takes the move even if a later outbox write fails. The
     /// answer's last part confirmed adds the done mark, when it `answers` the request (a timer
     /// occurrence's follow-up does not).
     async fn post_parts(
@@ -1109,19 +1171,41 @@ impl<T: Runtime> Core<T> {
         h: &HandoffRow,
         source: &str,
         answers: bool,
-        moved: &mut Option<RoomMove>,
-    ) -> Result<bool, String> {
+        tool: Option<&mut Option<RoomMove>>,
+    ) -> Result<Option<Instant>, String> {
         // Posting is serial. Take the state out while posting; completed deliveries (including
         // tool-only replies that never need a handling round) leave no cached destination.
         let key = (h.room.clone(), source.to_string());
         let mut delivery = self.deliveries().remove(&key).unwrap_or_default();
-        let result = self
-            .post_delivery(h, source, answers, moved, &mut delivery)
-            .await;
-        if !matches!(result, Ok(true)) {
-            self.deliveries().insert(key, delivery);
+        let follow_up = source
+            .strip_prefix(&h.message)
+            .is_some_and(follow_up_outbox);
+        if follow_up && tool.is_none() {
+            // On restart leave one tick for an immediate repeat of the tool call.
+            let now = Instant::now();
+            let due = match &delivery.retry {
+                Some((due, _)) => *due,
+                None => delivery.defer_follow_up(now),
+            };
+            if now < due {
+                self.deliveries().insert(key, delivery);
+                return Ok(Some(due));
+            }
         }
-        result
+        let result = self
+            .post_delivery(h, source, answers, tool, &mut delivery)
+            .await;
+        if matches!(result, Ok(true)) {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        let due = if follow_up {
+            delivery.defer_follow_up(now)
+        } else {
+            now + super::intake::TICK
+        };
+        self.deliveries().insert(key, delivery);
+        result.map(|_| Some(due))
     }
 
     // Decorate only the outgoing copy. Retry matching and recall use the original text.
@@ -1185,13 +1269,26 @@ impl<T: Runtime> Core<T> {
         h: &HandoffRow,
         source: &str,
         answers: bool,
-        moved: &mut Option<RoomMove>,
+        tool: Option<&mut Option<RoomMove>>,
         delivery: &mut Delivery,
     ) -> Result<bool, String> {
         let mut parts = self.parts_of(&h.room, source).await?;
         if !parts.iter().any(|p| p.state == "pending") {
             return Ok(true);
         }
+        // Only the live proposal call can register its approval after confirmation.
+        // Never finish a preview left by an interrupted call, even as a first answer.
+        let proposal = h.target == inbox::LEAD
+            && parts
+                .first()
+                .is_some_and(|p| p.text.starts_with(super::guidance::HEADER))
+            && parts.iter().any(|p| p.turn == 0 && p.state == "pending");
+        if proposal && tool.is_none() {
+            self.abandon_delivery(h, source).await?;
+            return Ok(true);
+        }
+        let mut ignored = None;
+        let moved = tool.unwrap_or(&mut ignored);
         let Some(target) = self.delivery_target(h, &parts, delivery).await else {
             return Ok(false);
         };
@@ -1204,8 +1301,17 @@ impl<T: Runtime> Core<T> {
         for part in parts.iter().filter(|p| p.state == "pending") {
             // The hub's stop waits for this try and the store of its outcome.
             let _try = self.tries.read().await;
-            let attempt = self.post_part(h, source, part, target, moved);
-            let Some(outcome) = attempt.await? else {
+            let outcome = self.post_part(h, source, part, target, moved).await?;
+            if proposal
+                && !matches!(
+                    outcome,
+                    Some(PartOutcome::Posted { .. } | PartOutcome::SourceGone)
+                )
+            {
+                self.abandon_delivery(h, source).await?;
+                return Err("proposal not confirmed as shown; no approval will work for it".into());
+            }
+            let Some(outcome) = outcome else {
                 return Ok(false);
             };
             match outcome {
@@ -2743,28 +2849,25 @@ impl<T: Runtime> Core<T> {
     /// Reads finished answers from the session files of those who answer this relay's requests
     /// (Cataly, and on Discord each work session a category hands its messages to,
     /// [`Answerer`]) and stores them for posting. Only the lead's later turns are posted as
-    /// continuations. Returns the restart results owed to be posted after them.
+    /// continuations. Returns whether any original answers may need posting.
     /// `turn_over` is true when the lead's last turn ended and nothing started since,
     /// which the idle readback may not show yet. The first call of a run adds the done
     /// marks that a stop left owed on answers posted within the owed window.
-    async fn store_answers(
-        self: &Arc<Self>,
-        turn_over: bool,
-    ) -> Result<Option<Vec<HandoffRow>>, String> {
+    async fn store_answers(self: &Arc<Self>, turn_over: bool) -> Result<bool, String> {
         let name = self.name;
-        if !self.swept.load(Ordering::Acquire) {
+        if self.legacy_progress.get().is_none() {
             let since = now_ms() - OWED_WINDOW_MS;
-            let owed = self
+            let (owed, progress) = self
                 .store
-                .read(move |r| r.done_owed(name, since))
+                .read(move |r| Ok((r.done_owed(name, since)?, r.pending_legacy_progress(name)?)))
                 .await
                 .map_err(|e| e.to_string())?;
             for h in owed {
                 self.mark_done(&h.room, &h.message);
             }
-            self.swept.store(true, Ordering::Release);
+            let _ = self.legacy_progress.set(progress);
         }
-        let (open, newest, restart_results) = self
+        let (open, newest) = self
             .store
             .read(move |r| {
                 let mut open = r.answers_open(name)?;
@@ -2773,17 +2876,13 @@ impl<T: Runtime> Core<T> {
                     // of time. Only an admitted request has an answer clock.
                     open.extend(r.work_answers_open(name, true)?);
                 }
-                Ok((
-                    open,
-                    r.answer_newest(name, inbox::LEAD)?,
-                    r.restart_results_pending(name)?,
-                ))
+                Ok((open, r.answer_newest(name, inbox::LEAD)?))
             })
             .await
             .map_err(|e| e.to_string())?;
         let mut newest = newest.filter(|h| self.later().ended.as_deref() != Some(&h.request_id));
         let mut waiting: HashMap<&str, Vec<&HandoffRow>> = HashMap::new();
-        let mut post = !restart_results.is_empty();
+        let mut post = false;
         for h in &open {
             if h.answer == "posting" {
                 post = true;
@@ -2815,7 +2914,7 @@ impl<T: Runtime> Core<T> {
             };
             post |= self.store_answers_of(&answerer, &requests, later).await?;
         }
-        Ok(post.then_some(restart_results))
+        Ok(post)
     }
 
     /// Don't consult a session at all for an empty round or a stored post.
@@ -3029,36 +3128,6 @@ impl<T: Runtime> Core<T> {
         Ok(())
     }
 
-    /// The answers open now, the sources of `restart_results`, and the delivery state kept only for
-    /// sources still being posted: what [`Core::post_answers`] posts.
-    async fn posting(
-        &self,
-        restart_results: &[HandoffRow],
-    ) -> Result<(Vec<HandoffRow>, Vec<String>), String> {
-        let name = self.name;
-        let posting = self
-            .store
-            .read(move |r| r.answers_posting(name))
-            .await
-            .map_err(|e| e.to_string())?;
-        let restart_sources: Vec<String> = restart_results
-            .iter()
-            .map(|h| format!("{}{RESTART_RESULT_SUFFIX}", h.message))
-            .collect();
-        let still = posting
-            .iter()
-            .map(|h| (&h.room, &h.message))
-            .chain(
-                restart_results
-                    .iter()
-                    .zip(&restart_sources)
-                    .map(|(h, source)| (&h.room, source)),
-            )
-            .collect();
-        keep_only(&mut self.deliveries(), &still);
-        Ok((posting, restart_sources))
-    }
-
     async fn handoff(&self, room: &str, message: &str) -> Result<Option<HandoffRow>, String> {
         let (name, room, message) = (self.name, room.to_string(), message.to_string());
         self.store
@@ -3164,36 +3233,55 @@ impl<T: Runtime> Core<T> {
         }
     }
 
-    /// Occurrences are independent follow-ups, not progress on the original request.
-    /// Keep their audience and existing final keys, with a distinct digest for progress.
+    /// Resolve an existing delivery before choosing a new key. Its stored parts
+    /// carry the nonces and the destination even for a rejected first attempt.
     async fn follow_up_suffix(
         &self,
         h: &HandoffRow,
         answer: &LeadAnswer,
         text: &str,
         files: Option<&str>,
-    ) -> Result<String, String> {
-        if answer.restart_result {
-            return Ok(RESTART_RESULT_SUFFIX.to_string());
-        }
-        if let Some(id) = answer.occurrence.as_deref() {
-            return Ok(occurrence_suffix(id, answer.progress));
-        }
-        let hash = outbox_hash(&format!("{text}{}", files.unwrap_or_default()));
-        let audience = if answer.progress {
-            PROGRESS_SUFFIX
-        } else if h.answer == "abandoned" {
-            FINAL_SUFFIX
+    ) -> Result<(String, Vec<PartRow>), String> {
+        let suffix = if answer.restart_result {
+            RESTART_RESULT_SUFFIX.to_string()
+        } else if let Some(id) = answer.occurrence.as_deref() {
+            occurrence_suffix(id, answer.progress)
         } else {
-            // Once posted, a replacement is still the same answer on a retry.
-            let replacement = format!("{}{FINAL_SUFFIX}{hash}", h.message);
-            if self.parts_of(&h.room, &replacement).await?.is_empty() {
-                "~"
+            let hash = outbox_hash(&format!("{text}{}", files.unwrap_or_default()));
+            if answer.progress {
+                format!("{PROGRESS_SUFFIX}{hash}")
             } else {
-                FINAL_SUFFIX
+                // A replacement changes abandoned to posted; a failed later turn
+                // can change posted back to abandoned. Neither changes a repeat's key.
+                let (old, new) = if h.answer == "abandoned" {
+                    ("~", FINAL_SUFFIX)
+                } else {
+                    (FINAL_SUFFIX, "~")
+                };
+                let previous = format!("{old}{hash}");
+                let stored = self
+                    .parts_of(&h.room, &format!("{}{previous}", h.message))
+                    .await?;
+                if !stored.is_empty() {
+                    return Ok((previous, stored));
+                }
+                format!("{new}{hash}")
             }
         };
-        Ok(format!("{audience}{hash}"))
+        let stored = self
+            .parts_of(&h.room, &format!("{}{suffix}", h.message))
+            .await?;
+        // Old writers used the same progress digest without the marker.
+        if stored.is_empty()
+            && let Some(legacy) = suffix.strip_prefix(OCCURRENCE_PROGRESS)
+        {
+            let old = format!("{}{legacy}", h.message);
+            let parts = self.parts_of(&h.room, &old).await?;
+            if !parts.is_empty() {
+                return Ok((legacy.to_string(), parts));
+            }
+        }
+        Ok((suffix, stored))
     }
 
     /// A later answer stored as its own outbox entry (the request's message and a digest of its
@@ -3211,39 +3299,35 @@ impl<T: Runtime> Core<T> {
         files: Option<String>,
     ) -> Result<FollowUp, String> {
         let tag = tag(self.name, &h.room, &h.message);
-        let suffix = self
+        let (suffix, stored) = self
             .follow_up_suffix(&h, answer, text, files.as_deref())
             .await?;
-        let mut source = format!("{}{suffix}", h.message);
-        let mut stored = self.parts_of(&h.room, &source).await?;
-        // Old writers used the same progress digest without the marker. Reuse the
-        // exact outbox and its nonces for a retry, including a partially sent reply.
-        if stored.is_empty()
-            && let Some(legacy) = suffix.strip_prefix(OCCURRENCE_PROGRESS)
-        {
-            let old = format!("{}{legacy}", h.message);
-            stored = self.parts_of(&h.room, &old).await?;
-            if !stored.is_empty() {
-                source = old;
-            }
-        }
-        if answer.occurrence.is_none() && !answer.restart_result {
-            if answer.progress
-                && h.answer == "posted"
-                && (stored.is_empty() || stored.iter().any(|p| p.state != "confirmed"))
-            {
+        let source = format!("{}{suffix}", h.message);
+        if answer.progress && (stored.is_empty() || stored.iter().any(|p| p.state != "confirmed")) {
+            if let Some(id) = &answer.occurrence {
+                let final_source = format!("{}{}", h.message, occurrence_suffix(id, false));
+                if !self.parts_of(&h.room, &final_source).await?.is_empty() {
+                    return Err(format!(
+                        "the final reply for this occurrence of {tag} is already stored"
+                    ));
+                }
+            } else if h.answer == "posted" {
                 return Err(format!("the final answer to {tag} is already posted"));
             }
-            if h.answer == "abandoned" && stored.is_empty() {
-                let (name, room, message) = (self.name, h.room.clone(), h.message.clone());
-                if self
-                    .store
-                    .read(move |r| r.replacement_pending(name, &room, &message))
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    return Err(format!("the final answer to {tag} is still being posted"));
-                }
+        }
+        if answer.occurrence.is_none()
+            && !answer.restart_result
+            && h.answer == "abandoned"
+            && stored.is_empty()
+        {
+            let (name, room, message) = (self.name, h.room.clone(), h.message.clone());
+            if self
+                .store
+                .read(move |r| r.replacement_pending(name, &room, &message))
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Err(format!("the final answer to {tag} is still being posted"));
             }
         }
         let named = self.named_answer_room(answer);
@@ -3316,6 +3400,7 @@ impl<T: Runtime> Core<T> {
         &self,
         posting: &HandoffRow,
         source: &str,
+        progress: bool,
     ) -> Result<String, String> {
         let tag = tag(self.name, &posting.room, &posting.message);
         let now = self.parts_of(&posting.room, source).await?;
@@ -3329,6 +3414,16 @@ impl<T: Runtime> Core<T> {
             Ok(format!("follow-up to {tag} posted ({out} part(s))"))
         } else if now.iter().any(|p| p.state == "dropped") {
             Err(unsure(&tag))
+        } else if !progress
+            && source
+                .strip_prefix(&posting.message)
+                .is_some_and(follow_up_outbox)
+            && !now.iter().any(|p| p.uncertain)
+        {
+            Err(format!(
+                "follow-up to {tag}: {out} of {} part(s) posted; saved for automatic retry, do not send a different reply",
+                now.len()
+            ))
         } else {
             Err(format!(
                 "follow-up to {tag}: {out} of {} part(s) posted; repeating the same text with no room posts only what is missing",
@@ -3874,6 +3969,10 @@ impl<T: Runtime> Core<T> {
                 ("reason", &why),
             ],
         );
+        self.abandon_delivery(h, source).await
+    }
+
+    async fn abandon_delivery(&self, h: &HandoffRow, source: &str) -> Result<(), String> {
         if source != h.message {
             return self.drop_answer(&h.room, source).await;
         }
@@ -3987,7 +4086,8 @@ fn last_tried(parts: &[PartRow]) -> Option<&PartRow> {
 /// Keeps only the sources still being posted: a delivery that finished or was given up leaves no
 /// entry behind.
 fn keep_only(deliveries: &mut HashMap<Key, Delivery>, still: &HashSet<(&String, &String)>) {
-    deliveries.retain(|(room, source), _| still.contains(&(room, source)));
+    // Independent follow-ups are pruned against their own pending sources in `post_answers`.
+    deliveries.retain(|(room, source), d| d.retry.is_some() || still.contains(&(room, source)));
 }
 
 /// A part given up in doubt is never confirmed by successfully posting the suffix.
@@ -4086,6 +4186,20 @@ mod tests {
                 _ => None,
             };
             assert_eq!(actual.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn refused_follow_ups_back_off_across_ordinary_posting_rounds() {
+        let mut deliveries = HashMap::new();
+        let key = key("101~012345abcdef");
+        deliveries.insert(key.clone(), Delivery::default());
+        let now = Instant::now();
+        for seconds in [3, 6, 12, 24, 48, 96, 192, 300, 300] {
+            deliveries.get_mut(&key).unwrap().defer_follow_up(now);
+            keep_only(&mut deliveries, &HashSet::new());
+            let (due, _) = deliveries[&key].retry.as_ref().unwrap();
+            assert_eq!(*due - now, Duration::from_secs(seconds));
         }
     }
 
