@@ -560,6 +560,7 @@ impl<T: Runtime> Round<T> {
         read_at: Instant,
     ) -> Result<Arrived, String> {
         let arrival = Arrival {
+            in_snapshot: false,
             room: room.into(),
             message: message.into(),
             seq,

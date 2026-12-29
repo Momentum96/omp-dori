@@ -291,6 +291,8 @@ struct Scope {
     pending: adoption::Pending,
     /// The first active-thread listing of this run is done.
     listed_once: bool,
+    /// Only new threads baselined by this run's first listing, never saved cursors.
+    first_snapshots: HashMap<Snowflake, i64>,
     /// Live passes must not overtake owner messages still undiscovered by REST.
     catching_up: HashMap<Snowflake, PendingRoom>,
     /// During scope recovery, following a thread is not proof that its history was read.
@@ -310,6 +312,15 @@ struct PendingRoom {
 }
 
 impl Scope {
+    /// REST may see a message before its `MESSAGE_CREATE` reaches us. Keep the
+    /// cursor for history; only the actual Gateway original can cross it.
+    fn in_snapshot(&self, room: Snowflake, message: Snowflake, live: bool) -> bool {
+        self.first_snapshots
+            .get(&room)
+            .is_some_and(|&through| message.seq() <= through)
+            && (live || self.pending.has_original(room, message))
+    }
+
     fn next_probe(&self) -> Option<(Snowflake, Instant)> {
         self.missing
             .iter()
@@ -986,6 +997,12 @@ impl<T: Runtime> Intake<T> {
             scope
                 .threads
                 .retain(|_, parent| new.channels.contains(parent));
+            let Scope {
+                threads,
+                first_snapshots,
+                ..
+            } = &mut *scope;
+            first_snapshots.retain(|thread, _| threads.contains_key(thread));
             scope.lookups.clear();
         }
         let applied = Snowflake::at_ms(applied_ms) - 1;
@@ -1318,8 +1335,7 @@ impl<T: Runtime> Intake<T> {
                 }
                 scope.listed.get(&parent).and_then(|p| p.added_after)
             };
-            let room = thread.to_string();
-            if !known.contains(&room) && !self.scope().pending.contains(thread) {
+            if !known.contains(&thread.to_string()) && !self.scope().pending.contains(thread) {
                 let position = if let Some(after) = since {
                     thread.seq().max(after)
                 } else if first {
@@ -1332,21 +1348,44 @@ impl<T: Runtime> Intake<T> {
                 } else {
                     thread.seq().max(Snowflake::at_ms(self.started_ms))
                 };
-                // The first owner event can arrive while the newest-message read runs.
-                if !self.scope().pending.contains(thread) {
-                    self.write(RelayWrite::Baseline {
-                        relay: NAME.into(),
-                        room,
-                        position,
-                        parent: Some(parent.to_string()),
-                    })
-                    .await
-                    .map_err(HistoryError::Store)?;
-                }
+                self.baseline_thread(thread, parent, position, first && since.is_none())
+                    .await?;
             }
             threads.insert(thread, parent);
         }
         self.replace_threads(threads);
+        Ok(())
+    }
+
+    /// Serialize the final pending check and publication with live admission,
+    /// without holding admission across the Discord read.
+    async fn baseline_thread(
+        &self,
+        thread: Snowflake,
+        parent: Snowflake,
+        position: i64,
+        snapshot: bool,
+    ) -> Result<(), HistoryError> {
+        let _admission = self.admission.lock().await;
+        if self.scope().pending.contains(thread) {
+            return Ok(());
+        }
+        let result = self
+            .write(RelayWrite::Baseline {
+                relay: NAME.into(),
+                room: thread.to_string(),
+                position,
+                parent: Some(parent.to_string()),
+            })
+            .await
+            .map_err(HistoryError::Store)?;
+        // A live thread update may have installed a cursor during the read.
+        if snapshot
+            && let RelayDone::NewBaseline(through) = result
+            && through > 0
+        {
+            self.scope().first_snapshots.insert(thread, through);
+        }
         Ok(())
     }
 
@@ -1730,6 +1769,7 @@ impl<T: Runtime> Intake<T> {
                     scope.thread_parent(room, parent)
                 };
                 let arrival = Arrival {
+                    in_snapshot: self.scope().in_snapshot(room, message, read_at.is_some()),
                     room: room.to_string(),
                     message: message.to_string(),
                     seq: message.seq(),

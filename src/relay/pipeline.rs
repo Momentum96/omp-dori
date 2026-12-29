@@ -137,6 +137,9 @@ impl LaneRoute {
 
 /// An owner message for the arrival queue, live or found by a catch-up read.
 pub(crate) struct Arrival {
+    /// A live original covered by a discovery snapshot, not a processed position.
+    /// The queue and hand-off still deduplicate the exact message.
+    pub(crate) in_snapshot: bool,
     pub(crate) room: String,
     pub(crate) message: String,
     pub(crate) seq: i64,
@@ -1300,6 +1303,7 @@ impl<T: Runtime> Core<T> {
         wake: &Notify,
     ) -> Result<Arrived, String> {
         let Arrival {
+            in_snapshot,
             room,
             message,
             seq,
@@ -1335,7 +1339,7 @@ impl<T: Runtime> Core<T> {
         });
         let write = RelayWrite::Arrive {
             relay: self.name.into(),
-            position_dedupe: self.position_dedupe,
+            position_dedupe: self.position_dedupe && !in_snapshot,
             room,
             message,
             seq,

@@ -827,6 +827,73 @@ fn a_new_watch_catches_up_its_active_threads_from_the_reload() {
     assert!(hub.stop().success());
 }
 
+/// The REST snapshot can already include an owner message whose live dispatch is
+/// still on the way. Only the dispatch is evidence that it belongs to this session.
+#[test]
+fn a_first_thread_snapshot_cannot_swallow_a_live_owner_message() {
+    first_snapshot(false);
+}
+
+#[test]
+fn a_first_thread_snapshot_cannot_swallow_a_pending_lookup() {
+    first_snapshot(true);
+}
+
+fn first_snapshot(during_listing: bool) {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    fake.thread(THIRD, CH);
+    let sibling = during_listing.then(|| {
+        fake.thread(NEW, CH);
+        fake.hold_history(NEW)
+    });
+    let old = fresh(1);
+    fake.put(FakeDiscord::message(THIRD, old, OWNER, "before startup"));
+    let listing = format!("/guilds/{GUILD}/threads/active");
+    let release = fake.hold("GET", &listing);
+    hub.start();
+    fake.wait(WAIT, |f| {
+        (!f.calls("GET", &listing).is_empty()).then_some(())
+    });
+    let live = fresh(2);
+    let original = FakeDiscord::message(THIRD, live, OWNER, "during discovery");
+    fake.put(original.clone());
+    release.send(()).unwrap();
+    if during_listing {
+        let path = format!("/channels/{NEW}/messages");
+        fake.wait(WAIT, |f| (!f.calls("GET", &path).is_empty()).then_some(()));
+    } else {
+        intake_ready(&hub);
+    }
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    assert_eq!(thread_deliveries(&db), Vec::<u64>::new());
+    fake.gw(Gw::Dispatch("MESSAGE_CREATE", original.clone()));
+    fake.gw(Gw::Dispatch("MESSAGE_CREATE", original.clone()));
+    if let Some(held) = sibling {
+        dispatch_barrier(&fake);
+        held.send(()).unwrap();
+        intake_ready(&hub);
+    }
+    let barrier = fresh(3);
+    fake.say(FakeDiscord::message(THIRD, barrier, OWNER, "barrier"));
+    answered(&fake, THIRD, barrier);
+    assert_eq!(thread_deliveries(&db), [live, barrier]);
+    assert!(hub.stop().success());
+    hub.start();
+    intake_ready(&hub);
+    // A saved cursor is not a fresh snapshot. Even a stale dispatch cannot reopen it.
+    fake.gw(Gw::Dispatch(
+        "MESSAGE_CREATE",
+        FakeDiscord::message(THIRD, old, OWNER, "before startup"),
+    ));
+    fake.gw(Gw::Dispatch("MESSAGE_CREATE", original));
+    let next = fresh(4);
+    fake.say(FakeDiscord::message(THIRD, next, OWNER, "after restart"));
+    answered(&fake, THIRD, next);
+    assert_eq!(thread_deliveries(&db), [live, barrier, next]);
+    assert!(hub.stop().success());
+}
+
 /// A guild listing outage must not block a known room, release a thread ahead of
 /// its own history, or lose a new thread visible only to the eventual listing.
 #[test]

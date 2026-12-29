@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Discord no longer skips a live owner message that already appeared in a
+  thread's first history snapshot. Older history stays skipped.
+
 ## 0.3.3 (2026-12-29)
 
 - Cataly asks work sessions to follow your original request through all authorized
