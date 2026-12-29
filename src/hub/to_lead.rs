@@ -404,26 +404,49 @@ async fn offer(
     Box::pin(deliver(hub, e, job, text)).await
 }
 
+struct Retry {
+    due: Instant,
+    id: i64,
+    warned: bool,
+}
+
+impl Retry {
+    fn new(id: i64) -> Self {
+        Self {
+            due: Instant::now() + RETRY_INTERVAL,
+            id,
+            warned: false,
+        }
+    }
+}
+
 /// Give fresh pages a turn between retries, even if one refusal never clears.
 async fn retry_one(
     hub: &Hub,
     executable: &std::path::Path,
-    retries: &mut VecDeque<(Instant, i64)>,
+    retries: &mut VecDeque<Retry>,
 ) -> Result<(), String> {
-    let Some((_, id)) = retries.pop_front_if(|(due, _)| *due <= Instant::now()) else {
+    let Some(mut retry) = retries.pop_front_if(|r| r.due <= Instant::now()) else {
         return Ok(());
     };
+    let id = retry.id;
     let event = hub
         .store
         .read(move |r| r.event(id))
         .await
         .map_err(|e| e.to_string())?;
     if let Some(e) = event
-        && offer(hub, &e, &job_route(&e), executable, Attempt::Deferred)
-            .await
-            .is_err()
+        && let Err(why) = offer(hub, &e, &job_route(&e), executable, Attempt::Deferred).await
     {
-        retries.push_back((Instant::now() + RETRY_INTERVAL, id));
+        if !retry.warned {
+            log::warn(
+                "deferred event still not handed to a session",
+                &[("event", &id), ("error", &why)],
+            );
+            retry.warned = true;
+        }
+        retry.due = Instant::now() + RETRY_INTERVAL;
+        retries.push_back(retry);
     } else {
         // Admission clears the key itself. A retired watch or a pruned
         // event after a rollback can also finish without an admission.
@@ -448,7 +471,7 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
         .await
         .map_err(|e| e.to_string())?
         .into_iter()
-        .map(|id| (Instant::now() + RETRY_INTERVAL, id))
+        .map(Retry::new)
         .collect();
     loop {
         retry_one(&hub, &executable, &mut retries).await?;
@@ -517,8 +540,7 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
         }
         if let Some(last) = page.through {
             at = last;
-            let due = Instant::now() + RETRY_INTERVAL;
-            retries.extend(refused.iter().map(|&id| (due, id)));
+            retries.extend(refused.iter().copied().map(Retry::new));
             let write = LeadWrite::RoutePage {
                 through: at,
                 refused,
@@ -526,7 +548,7 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             hub.store.lead(write).await.map_err(|e| e.to_string())?;
             continue;
         }
-        let next = retries.front().map(|&(due, _)| due);
+        let next = retries.front().map(|retry| retry.due);
         tokio::select! {
             () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {}
             got = live.changed() => if got.is_err() { return Ok(()); },
