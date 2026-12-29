@@ -1,6 +1,9 @@
 # Changelog
 
 ## Unreleased
+- Cataly automatically retries missed follow-ups, including timer and promise
+  replies, when the messenger definitely did not accept them. It does not repeat
+  a follow-up whose delivery is uncertain.
 
 ## 0.3.3 (2026-12-29)
 

@@ -29,7 +29,7 @@ pub(crate) const RETRY_START: Duration = Duration::from_secs(30);
 /// Leave time for the store and the reply within the CLI's 30-second call.
 const RESET_WAIT: Duration = Duration::from_secs(20);
 /// The handling round runs at least this often while work is open.
-const TICK: Duration = Duration::from_secs(3);
+pub(super) const TICK: Duration = Duration::from_secs(3);
 const IDLE_TICK: Duration = Duration::from_secs(30);
 
 /// Intake health (DISC-IN req. 60, MSG req. 15).
@@ -654,6 +654,7 @@ impl<T: Runtime> Round<T> {
                 Ok(r.queue_waiting(name)?
                     || !r.answers_open(name)?.is_empty()
                     || !r.controls_posting(name)?.is_empty()
+                    || !r.report_pending(name)?.is_empty()
                     || !r.restart_results_pending(name)?.is_empty())
             })
             .await

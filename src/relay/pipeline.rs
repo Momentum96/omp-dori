@@ -37,9 +37,10 @@ use crate::store::Store;
 use crate::store::lead::{LeadWrite, OwnerAdmission, SuperkitSource};
 use crate::store::relay::{
     Arrived, FINAL_SUFFIX, HandoffRow, OWED_WINDOW_MS, OwnerWords, PROGRESS_SUFFIX, PartRow,
-    QueueKey, QueueRow, RESTART_RESULT_SUFFIX, Recall, RelayDone, RelayWrite, STOP_TARGET,
+    QueueKey, QueueRow, RESTART_RESULT_SUFFIX, Recall, RelayDone, RelayWrite, Report, STOP_TARGET,
     SUPERKIT_TARGET, done_mark,
 };
+use crate::sys::backoff::Backoff;
 use crate::sys::latency::Latency;
 use crate::sys::{now_ms, secrets};
 
@@ -65,6 +66,17 @@ pub(crate) fn promise_outbox(suffix: &str) -> bool {
         .unwrap_or(suffix)
         .strip_prefix(PROMISE_OUTBOX)
         .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The other follow-ups use `~` plus the digest, including timer occurrences.
+/// Control receipts and restart results have their own recovery paths.
+pub(crate) fn follow_up_outbox(suffix: &str) -> bool {
+    promise_outbox(suffix)
+        || suffix
+            .strip_prefix(OCCURRENCE_PROGRESS)
+            .unwrap_or(suffix)
+            .strip_prefix('~')
+            .is_some_and(|hash| hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn outbox_hash(said: &str) -> String {
@@ -330,6 +342,20 @@ struct Delivery {
     target: Option<Target>,
     stuck: bool,
     stored: Option<Instant>,
+    retry: Option<(Instant, Backoff)>,
+}
+
+impl Delivery {
+    // Timing only paces attempts. The durable part states decide whether a retry is safe.
+    fn defer_follow_up(&mut self, now: Instant) {
+        let (due, backoff) = self.retry.get_or_insert_with(|| {
+            (
+                now,
+                Backoff::new(super::intake::TICK, Duration::from_mins(5)),
+            )
+        });
+        *due = now + backoff.next_delay();
+    }
 }
 
 /// What changed during this posting pass. The destination pin is overwritten on the next
@@ -633,13 +659,34 @@ impl<T: Runtime> Core<T> {
             .read(move |r| r.report_pending(relay))
             .await
             .map_err(|e| e.to_string())?;
-        for (h, source, final_report) in reports {
-            if matches!(h.answer.as_str(), "posting" | "posted" | "dropped") {
+        let pending: HashSet<_> = reports
+            .iter()
+            .filter(|(_, _, report)| *report == Report::FollowUp)
+            .map(|(h, source, _)| (&h.room, source))
+            .collect();
+        self.deliveries().retain(|(room, source), delivery| {
+            delivery.retry.is_none() || pending.contains(&(room, source))
+        });
+        for (h, source, report) in reports {
+            if report == Report::FollowUp {
+                let mut deliveries = self.deliveries();
+                let delivery = deliveries
+                    .entry((h.room.clone(), source.clone()))
+                    .or_default();
+                // On restart leave one tick for an immediate repeat of the tool call.
+                let Some((due, _)) = &delivery.retry else {
+                    delivery.defer_follow_up(Instant::now());
+                    continue;
+                };
+                if Instant::now() < *due {
+                    continue;
+                }
+            } else if matches!(h.answer.as_str(), "posting" | "posted" | "dropped") {
                 self.drop_answer(&h.room, &source).await?;
-            } else {
-                self.post_parts(&h, &source, final_report, &mut None)
-                    .await?;
+                continue;
             }
+            self.post_parts(&h, &source, report == Report::Final, &mut None)
+                .await?;
         }
         let warnings = relay == crate::relay::discord::intake::NAME
             && !self.marking_failed.load(Ordering::Acquire);
@@ -1116,6 +1163,12 @@ impl<T: Runtime> Core<T> {
             .post_delivery(h, source, answers, moved, &mut delivery)
             .await;
         if !matches!(result, Ok(true)) {
+            if source
+                .strip_prefix(&h.message)
+                .is_some_and(follow_up_outbox)
+            {
+                delivery.defer_follow_up(Instant::now());
+            }
             self.deliveries().insert(key, delivery);
         }
         result
@@ -3325,6 +3378,15 @@ impl<T: Runtime> Core<T> {
             Ok(format!("follow-up to {tag} posted ({out} part(s))"))
         } else if now.iter().any(|p| p.state == "dropped") {
             Err(unsure(&tag))
+        } else if source
+            .strip_prefix(&posting.message)
+            .is_some_and(follow_up_outbox)
+            && !now.iter().any(|p| p.uncertain)
+        {
+            Err(format!(
+                "follow-up to {tag}: {out} of {} part(s) posted; saved for automatic retry, do not send a different reply",
+                now.len()
+            ))
         } else {
             Err(format!(
                 "follow-up to {tag}: {out} of {} part(s) posted; repeating the same text with no room posts only what is missing",
@@ -3983,7 +4045,8 @@ fn last_tried(parts: &[PartRow]) -> Option<&PartRow> {
 /// Keeps only the sources still being posted: a delivery that finished or was given up leaves no
 /// entry behind.
 fn keep_only(deliveries: &mut HashMap<Key, Delivery>, still: &HashSet<(&String, &String)>) {
-    deliveries.retain(|(room, source), _| still.contains(&(room, source)));
+    // Independent follow-ups are pruned against their own pending sources in `answers`.
+    deliveries.retain(|(room, source), d| d.retry.is_some() || still.contains(&(room, source)));
 }
 
 /// A part given up in doubt is never confirmed by successfully posting the suffix.
@@ -4082,6 +4145,20 @@ mod tests {
                 _ => None,
             };
             assert_eq!(actual.as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn refused_follow_ups_back_off_across_ordinary_posting_rounds() {
+        let mut deliveries = HashMap::new();
+        let key = key("101~012345abcdef");
+        deliveries.insert(key.clone(), Delivery::default());
+        let now = Instant::now();
+        for seconds in [3, 6, 12, 24, 48, 96, 192, 300, 300] {
+            deliveries.get_mut(&key).unwrap().defer_follow_up(now);
+            keep_only(&mut deliveries, &HashSet::new());
+            let (due, _) = deliveries[&key].retry.as_ref().unwrap();
+            assert_eq!(*due - now, Duration::from_secs(seconds));
         }
     }
 

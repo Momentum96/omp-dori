@@ -6450,10 +6450,102 @@ fn each_due_repeat_posts_identical_text_once_in_the_promising_thread() {
     assert!(hub.stop().success());
 }
 
-/// A refusal in a private thread never sends the promised follow-up to the request's channel.
-/// After restart, the same occurrence retries only in the thread and is posted once.
+#[test]
+fn a_refused_follow_up_finishes_without_another_tool_call() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_417, "keep me posted");
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let message = format!("discord:{CH}/{source}");
+    let (said, error) = lead.tool(&json!({"op":"answer", "message":message, "text":"first"}));
+    assert!(!error, "{said}");
+    fake.script_in(CH, &[400]);
+    let follow = json!({"op":"answer", "message":message, "text":"later"});
+    let (said, error) = lead.tool(&follow);
+    assert!(error && said.contains("0 of 1 part(s) posted"), "{said}");
+    assert!(said.contains("saved for automatic retry"), "{said}");
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["content"] == "later")
+    });
+    let (said, error) = lead.tool(&follow);
+    assert!(!error && said.contains("already posted"), "{said}");
+    assert_eq!(fake.bot_messages(CH).len(), 2);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_refused_timer_answer_resumes_after_restart_without_settling_the_request() {
+    retry_timer_answer(false);
+}
+
+#[test]
+fn a_refused_timer_answer_retries_only_the_missing_progress_part() {
+    retry_timer_answer(true);
+}
+
+fn retry_timer_answer(progress: bool) {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_418, "remind me");
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let message = format!("discord:{CH}/{source}");
+    let (said, error) = lead.tool(&json!({
+        "op":"timer.set", "name":"later", "message":message, "at":"1s", "text":"remind"
+    }));
+    assert!(!error, "{said}");
+    let id = hub.until(WAIT, || timer_ids(&hub).into_iter().next());
+    let mut refusals = [400; 64];
+    let text = if progress {
+        refusals[0] = 0;
+        format!("{}reminder", "word ".repeat(600))
+    } else {
+        "reminder".into()
+    };
+    fake.script_in(CH, &refusals);
+    let call = json!({"op":"answer", "message":message, "id":id, "text":text, "progress":progress});
+    let (said, error) = lead.tool(&call);
+    let posted = if progress { "1 of 2" } else { "0 of 1" };
+    assert!(error && said.contains(posted), "{said}");
+    drop(lead);
+    assert!(hub.stop().success());
+    fake.unscript_in(CH);
+    hub.start();
+    ready(&hub);
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH).into_iter().find(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("reminder"))
+        })
+    });
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let (said, error) = lead.tool(&call);
+    assert!(!error && said.contains("already posted"), "{said}");
+    assert_eq!(fake.bot_messages(CH).len(), if progress { 2 } else { 1 });
+    let (said, error) = lead.tool(&json!({"op":"answer", "message":message, "text":"answer"}));
+    assert!(!error && said.contains("posted as its reply"), "{said}");
+    assert!(hub.stop().success());
+}
+
 #[test]
 fn a_promise_follow_up_stays_pending_when_its_private_thread_refuses_it() {
+    private_promise_retry(false);
+}
+
+#[test]
+fn a_refused_promise_retries_automatically_in_its_private_thread_only() {
+    private_promise_retry(true);
+}
+
+/// A refusal in a private thread never sends the promised follow-up to the request's channel.
+/// After restart, the same occurrence retries only in the thread and is posted once.
+fn private_promise_retry(automatic: bool) {
     let fake = FakeDiscord::start();
     let mut hub = tool_hub(&fake, &[]);
     hub.start();
@@ -6472,7 +6564,7 @@ fn a_promise_follow_up_stays_pending_when_its_private_thread_refuses_it() {
     assert!(!error, "{said}");
     assert_eq!(promises(&hub), [("by".into(), source.clone())]);
     // The asynchronous registration notice uses the same thread. Let it post before
-    // scripting the two refusals, so it cannot consume one during the restart.
+    // keeping that thread closed until we explicitly reopen it.
     fake.wait(WAIT, |f| {
         f.bot_messages(&source).into_iter().find(|message| {
             message["content"]
@@ -6498,7 +6590,7 @@ fn a_promise_follow_up_stays_pending_when_its_private_thread_refuses_it() {
         .flatten()
     });
     fake.channel(&source, 12, Some(CH));
-    fake.script_in(&source, &[403, 403]);
+    fake.script_in(&source, &[403; 64]);
     let call = json!({ "op": "answer", "message": reference, "id": id, "text": "Checked." });
     let (said, error) = lead.tool(&call);
     assert!(error && said.contains("0 of 1 part(s) posted"), "{said}");
@@ -6510,15 +6602,22 @@ fn a_promise_follow_up_stays_pending_when_its_private_thread_refuses_it() {
     };
     assert_eq!((checked(&source), checked(CH)), (0, 0));
     assert!(hub.stop().success());
+    if automatic {
+        fake.unscript_in(&source);
+    }
     hub.start();
     ready(&hub);
     let (mut lead, _) = LeadBridge::connect(&hub);
-    let (said, error) = lead.tool(&call);
-    assert!(error && said.contains("0 of 1 part(s) posted"), "{said}");
-    assert_eq!((checked(&source), checked(CH)), (0, 0));
-    fake.unscript_in(&source);
-    let (said, error) = lead.tool(&call);
-    assert!(!error && said.contains("posted (1 part(s))"), "{said}");
+    if automatic {
+        hub.until(WAIT, || (checked(&source) == 1).then_some(()));
+    } else {
+        let (said, error) = lead.tool(&call);
+        assert!(error && said.contains("0 of 1 part(s) posted"), "{said}");
+        assert_eq!((checked(&source), checked(CH)), (0, 0));
+        fake.unscript_in(&source);
+        let (said, error) = lead.tool(&call);
+        assert!(!error && said.contains("posted (1 part(s))"), "{said}");
+    }
     let (said, error) = lead.tool(&call);
     assert!(!error && said.contains("already posted"), "{said}");
     assert_eq!((checked(&source), checked(CH)), (1, 0));

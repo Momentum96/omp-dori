@@ -1160,6 +1160,7 @@ impl<T: Runtime> Intake<T> {
                         // or idle readback is visible. Keep polling those replies too.
                         || !r.work_answers_open(NAME, true)?.is_empty()
                         || !r.controls_posting(NAME)?.is_empty()
+                        || !r.report_pending(NAME)?.is_empty()
                         || r.flag(NAME, "catch_up")?)
                 })
                 .await

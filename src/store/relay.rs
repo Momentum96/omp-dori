@@ -96,6 +96,15 @@ pub(crate) struct HandoffRow {
     pub(crate) created_ms: i64,
 }
 
+/// Only a replacement final settles the request. An independent follow-up also
+/// survives the original answer, unlike an ordinary progress report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Report {
+    Progress,
+    Final,
+    FollowUp,
+}
+
 /// One outbox part.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PartRow {
@@ -1636,9 +1645,9 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     tx.execute(
         &format!("WITH watched(ref) AS (SELECT CASE WHEN json_valid(doc) THEN \
          CASE kind WHEN ?2 THEN json_extract(doc, '$.message') \
-                   WHEN ?8 THEN json_extract(doc, '$.resume.message') \
+                   WHEN ?5 THEN json_extract(doc, '$.resume.message') \
                    ELSE json_extract(doc, '$.relay') || ':' || json_extract(doc, '$.room') || '/' || \
-                        json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3, ?8)) \
+                        json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3, ?5)) \
          DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
          AND h.answer <> 'posting' AND (h.answer <> 'waiting' OR (h.target <> ?4 AND NOT ({category}))) \
          AND (h.thread_owner_text IS NULL OR NOT EXISTS (\
@@ -1648,14 +1657,12 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
          WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
          AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
-                        AND p.source = h.message || ?5 AND p.state = 'pending') \
+                        AND p.source BETWEEN h.message || '~' AND h.message || '~~' AND p.state = 'pending') \
          AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
                          AND p.source BETWEEN h.message || ?6 AND h.message || ?6 || '~' \
-                         AND (p.state = 'pending' OR (h.target = ?4 AND h.answer = 'abandoned' \
+                         AND h.target = ?4 AND h.answer = 'abandoned' \
                               AND EXISTS (SELECT 1 FROM owed_replies o WHERE o.relay = h.relay \
-                                          AND o.room = h.room AND o.message = h.message AND o.settled_ms IS NULL)))) \
-         AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
-                         AND p.source BETWEEN h.message || ?7 AND h.message || ?7 || '~' AND p.state = 'pending') \
+                                          AND o.room = h.room AND o.message = h.message AND o.settled_ms IS NULL)) \
          AND EXISTS (SELECT 1 FROM positions p WHERE p.relay = h.relay AND p.room = h.room \
          AND p.position >= h.seq) \
          AND h.relay || ':' || h.room || '/' || h.message \
@@ -1665,10 +1672,8 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
             super::coord::TIMER,
             super::coord::PROMISE,
             inbox::LEAD,
-            RESTART_RESULT_SUFFIX,
+            super::coord::USAGE_RESET,
             PROGRESS_SUFFIX,
-            FINAL_SUFFIX,
-            super::coord::USAGE_RESET
         ],
     )?;
     // Routing can outlive the proof. Only a queued 'handed' row can retry.
@@ -2205,33 +2210,49 @@ impl Reads {
             .collect()
     }
 
-    /// Pending progress and replacement final reports retain their own sources.
+    /// Pending reports and independent follow-ups retain their own sources.
     pub(crate) fn report_pending(
         &self,
         relay: &str,
-    ) -> rusqlite::Result<Vec<(HandoffRow, String, bool)>> {
-        // Group pending sources first, then look up one exact hand-off per report. Joining
-        // on a variable-length prefix would compare every part with every request in its room.
+    ) -> rusqlite::Result<Vec<(HandoffRow, String, Report)>> {
+        // Group pending sources first, then look up one exact hand-off per report.
+        // An untried tail must not bypass an uncertain or dropped first part.
         let mut stmt = self.0.prepare_cached(
             "SELECT h.room, h.message, h.seq, h.target, h.request_id, h.digest, h.state, h.answer, \
              h.created_ms, p.source FROM (\
                  SELECT room, source, MIN(created_ms) AS created_ms FROM outbox_parts \
-                 WHERE relay = ?1 AND (instr(source, ?2) > 0 OR instr(source, ?3) > 0) \
-                 AND state = 'pending' GROUP BY room, source\
+                 WHERE relay = ?1 AND state = 'pending' AND instr(source, '~') > 0 GROUP BY room, source\
              ) p CROSS JOIN handoffs h ON h.relay = ?1 AND h.room = p.room \
              AND h.message = substr(p.source, 1, instr(p.source, '~') - 1) \
-             WHERE h.target = ?4 AND h.state IN ('handed', 'delivered', 'in_doubt') \
+             WHERE h.target = ?2 AND h.state IN ('handed', 'delivered', 'in_doubt') \
+             AND (instr(p.source, ?3) > 0 OR instr(p.source, ?4) > 0 OR (\
+                 h.answer NOT IN ('posting', 'dropped') AND EXISTS (\
+                 SELECT 1 FROM outbox_parts d WHERE d.relay = ?1 AND d.room = p.room \
+                 AND d.source = p.source AND d.idx = 0 AND d.destination IS NOT NULL) AND NOT EXISTS (\
+                 SELECT 1 FROM outbox_parts o WHERE o.relay = ?1 AND o.room = p.room \
+                 AND o.source = p.source AND (o.uncertain OR o.state = 'dropped')))) \
              ORDER BY p.created_ms, h.seq",
         )?;
-        stmt.query_map(
-            params![relay, PROGRESS_SUFFIX, FINAL_SUFFIX, inbox::LEAD],
-            |r| {
-                let source: String = r.get(9)?;
-                let final_report = source.contains(FINAL_SUFFIX);
-                Ok((handoff_from_row(r)?, source, final_report))
-            },
-        )?
-        .collect()
+        let mut rows = stmt.query(params![relay, inbox::LEAD, PROGRESS_SUFFIX, FINAL_SUFFIX])?;
+        let mut pending = Vec::new();
+        while let Some(row) = rows.next()? {
+            let source: String = row.get(9)?;
+            let h = handoff_from_row(row)?;
+            let Some(suffix) = source.strip_prefix(&h.message) else {
+                continue;
+            };
+            let report = if suffix.starts_with(PROGRESS_SUFFIX) {
+                Report::Progress
+            } else if suffix.starts_with(FINAL_SUFFIX) {
+                Report::Final
+            } else if crate::relay::pipeline::follow_up_outbox(suffix) {
+                Report::FollowUp
+            } else {
+                continue;
+            };
+            pending.push((h, source, report));
+        }
+        Ok(pending)
     }
 
     pub(crate) fn replacement_pending(
@@ -3760,7 +3781,7 @@ mod tests {
             .read(move |r| {
                 assert_eq!(
                     r.report_pending("discord")?,
-                    [] as [(HandoffRow, String, bool); 0]
+                    [] as [(HandoffRow, String, Report); 0]
                 );
                 let parts = r.parts("discord", "c", &stale)?;
                 assert_eq!(parts[0].state, "confirmed");
@@ -3983,6 +4004,59 @@ mod tests {
         assert_eq!(owed(window).await, ["15"]);
     }
 
+    #[test]
+    fn automatic_follow_ups_need_a_known_destination_and_no_doubtful_parts() {
+        let dir = crate::sys::fs::tests::scratch("pending-follow-ups");
+        let path = dir.join("cataly.db");
+        let mut db = rusqlite::Connection::open(&path).unwrap();
+        crate::store::schema::migrate(&mut db, &dir.join("backup")).unwrap();
+        db.execute_batch(
+            "INSERT INTO handoffs (relay,room,message,seq,target,request_id,digest,state,answer,created_ms,updated_ms)
+             VALUES ('discord','c','12',12,'lead','a','d','delivered','posted',1,1);",
+        )
+        .unwrap();
+        let mut reads = Reads(db);
+        let cases = [
+            ("pending", false, Some("thread"), true),
+            ("confirmed", false, Some("thread"), true),
+            ("pending", true, Some("thread"), false),
+            ("dropped", true, Some("thread"), false),
+            ("dropped", false, Some("thread"), false),
+            ("pending", false, None, false),
+        ];
+        for (suffix, automatic) in [
+            ("~012345abcdef", true),
+            ("~p012345abcdef", true),
+            ("~occurrence-progress~012345abcdef", true),
+            ("~occurrence-progress~p012345abcdef", true),
+            ("~restart", false),
+            ("~superkit", false),
+        ] {
+            let source = format!("12{suffix}");
+            for (state, uncertain, room, safe) in cases.into_iter().chain(cases.into_iter().rev()) {
+                reads.0.execute("DELETE FROM outbox_parts", []).unwrap();
+                reads.0.execute(
+                    "INSERT INTO outbox_parts (relay,room,source,idx,text,nonce,destination,state,uncertain,created_ms,updated_ms)
+                     VALUES ('discord','c',?1,0,'first','a',?2,?3,?4,1,1),
+                            ('discord','c',?1,1,'last','b',NULL,'pending',0,1,1)",
+                    params![source, room, state, uncertain],
+                ).unwrap();
+                for reopen in [false, true] {
+                    if reopen {
+                        reads = Reads(rusqlite::Connection::open(&path).unwrap());
+                    }
+                    let pending = reads.report_pending("discord").unwrap();
+                    if automatic && safe {
+                        assert!(matches!(pending.as_slice(), [(h, key, Report::FollowUp)]
+                            if h.message == "12" && key == &source));
+                    } else {
+                        assert!(pending.is_empty(), "{pending:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_replacement_final_supersedes_pending_progress_and_completes_joined_answers() {
         let (store, _w, dir) = open_temp("relay-replace-progress");
@@ -4019,7 +4093,7 @@ mod tests {
         for idx in 0..2 {
             let pending = store.read(|r| r.report_pending("discord")).await.unwrap();
             assert!(
-                matches!(pending.as_slice(), [(h, key, true)] if h.message == "12" && key == &source)
+                matches!(pending.as_slice(), [(h, key, Report::Final)] if h.message == "12" && key == &source)
             );
             assert_eq!(store.read(joined).await.unwrap(), Some(false));
             assert_eq!(store.read(Reads::owed_reply_count).await.unwrap(), 1);
@@ -4041,7 +4115,7 @@ mod tests {
             .read(|r| {
                 assert_eq!(
                     r.report_pending("discord")?,
-                    [] as [(HandoffRow, String, bool); 0]
+                    [] as [(HandoffRow, String, Report); 0]
                 );
                 assert_eq!(r.joined_answer("discord", "c", "12", "w-1")?, None);
                 assert_eq!(r.joined_answer("discord", "c", "13", inbox::LEAD)?, None);
