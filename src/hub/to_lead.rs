@@ -1,7 +1,7 @@
 //! What reaches the lead without the owner writing (DESIGN 6.1 routing, 12.2 C3): events of the
 //! kinds the lead acts on, delivered through its inbox (urgent wakes, quiet waits).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -372,24 +372,18 @@ fn promise_reply(text: &mut String, fields: Option<&str>) {
     );
 }
 
-enum Attempt {
-    Inline,
-    LastInline,
-    Deferred,
-}
-
 async fn offer(
     hub: &Hub,
     e: &EventRecord,
     job: &JobRoute<'_>,
     executable: &std::path::Path,
-    attempt: Attempt,
+    attempt: usize,
 ) -> Result<(), String> {
     let text = match report_files(&hub.store, e).await {
         Ok(files) => text_of(e, executable, files.as_ref()),
-        Err(why) if matches!(attempt, Attempt::Inline) => return Err(why),
+        Err(why) if attempt < DELIVER_RETRIES.len() => return Err(why),
         Err(why) => {
-            if matches!(attempt, Attempt::LastInline) {
+            if attempt == DELIVER_RETRIES.len() {
                 log::warn(
                     "report files not read",
                     &[("event", &e.id), ("error", &why)],
@@ -404,58 +398,91 @@ async fn offer(
     Box::pin(deliver(hub, e, job, text)).await
 }
 
-struct Retry {
-    due: Instant,
-    id: i64,
-    warned: bool,
+// A refusal schedules an ID instead of blocking the page. Only stable IDs
+// survive a restart. A newer digest or quiet report cancels its older retry.
+#[derive(Default)]
+struct Retries {
+    due: BTreeMap<(Instant, i64), usize>,
+    latest: HashMap<(String, String), (Instant, i64)>,
 }
 
-impl Retry {
-    fn new(id: i64) -> Self {
-        Self {
-            due: Instant::now() + RETRY_INTERVAL,
-            id,
-            warned: false,
-        }
+impl Retries {
+    fn next(&self) -> Option<Instant> {
+        self.due.first_key_value().map(|(&(when, _), _)| when)
     }
-}
 
-/// Give fresh pages a turn between retries, even if one refusal never clears.
-async fn retry_one(
-    hub: &Hub,
-    executable: &std::path::Path,
-    retries: &mut VecDeque<Retry>,
-) -> Result<(), String> {
-    let Some(mut retry) = retries.pop_front_if(|r| r.due <= Instant::now()) else {
-        return Ok(());
-    };
-    let id = retry.id;
-    let event = hub
-        .store
-        .read(move |r| r.event(id))
-        .await
-        .map_err(|e| e.to_string())?;
-    if let Some(e) = event
-        && let Err(why) = offer(hub, &e, &job_route(&e), executable, Attempt::Deferred).await
-    {
-        if !retry.warned {
-            log::warn(
-                "deferred event still not handed to a session",
-                &[("event", &id), ("error", &why)],
-            );
-            retry.warned = true;
+    async fn send(
+        &mut self,
+        hub: &Hub,
+        e: &EventRecord,
+        job: &JobRoute<'_>,
+        executable: &std::path::Path,
+        attempt: usize,
+    ) -> bool {
+        let once = once_only(e);
+        let latest = || (e.kind.clone(), e.subject.clone());
+        if !once
+            && !self.latest.is_empty()
+            && let Some(old) = self.latest.remove(&latest())
+        {
+            self.due.remove(&old);
         }
-        retry.due = Instant::now() + RETRY_INTERVAL;
-        retries.push_back(retry);
-    } else {
-        // Admission clears the key itself. A retired watch or a pruned
-        // event after a rollback can also finish without an admission.
+        let Err(why) = offer(hub, e, job, executable, attempt).await else {
+            return true;
+        };
+        let delay = DELIVER_RETRIES
+            .get(attempt)
+            .copied()
+            .or(once.then_some(RETRY_INTERVAL));
+        if attempt == 0 || attempt == DELIVER_RETRIES.len() {
+            log::warn(
+                "event not handed to a session",
+                &[
+                    ("event", &e.id),
+                    ("error", &why),
+                    ("again", &delay.is_some()),
+                ],
+            );
+        }
+        if let Some(delay) = delay {
+            let key = (Instant::now() + delay, e.id);
+            self.due.insert(key, attempt.saturating_add(1));
+            if !once {
+                self.latest.insert(latest(), key);
+            }
+        }
+        false
+    }
+
+    async fn retry_one(&mut self, hub: &Hub, executable: &std::path::Path) -> Result<(), String> {
+        let Some((&(when, id), &attempt)) = self.due.first_key_value() else {
+            return Ok(());
+        };
+        if when > Instant::now() {
+            return Ok(());
+        }
+        self.due.pop_first();
+        let event = hub
+            .store
+            .read(move |r| r.event(id))
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(e) = event {
+            let job = job_route(&e);
+            if !self.send(hub, &e, &job, executable, attempt).await || job.lane.is_none() {
+                return Ok(());
+            }
+            // Admission retires the key atomically. A retired watch can finish
+            // without admission, as can an event pruned during a rollback.
+        } else {
+            self.latest.retain(|_, key| key.1 != id);
+        }
         hub.store
             .lead(LeadWrite::RetireRetry(id))
             .await
             .map_err(|e| e.to_string())?;
+        Ok(())
     }
-    Ok(())
 }
 
 /// Hand each change to one session. The cursor also passes the unchanged observations.
@@ -465,16 +492,19 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
     let candidates = TO_LEAD.map(EventKind::name);
     let kinds = Arc::new(serde_json::to_string(&candidates).map_err(|e| e.to_string())?);
     let executable = std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))?;
-    let mut retries: VecDeque<_> = hub
+    let mut retries = Retries::default();
+    for id in hub
         .store
         .read(crate::store::Reads::refused_events)
         .await
         .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(Retry::new)
-        .collect();
-    loop {
-        retry_one(&hub, &executable, &mut retries).await?;
+    {
+        retries
+            .due
+            .insert((Instant::now() + RETRY_INTERVAL, id), DELIVER_RETRIES.len());
+    }
+    while !*stop.borrow() {
+        retries.retry_one(&hub, &executable).await?;
         let selected = Arc::clone(&kinds);
         let page = hub
             .store
@@ -483,6 +513,7 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             .map_err(|e| e.to_string())?;
         let some_threads = hub.config().lead_takes_some_lane_threads();
         let mut refused = Vec::new();
+        let mut through = page.through;
         for e in &page.events {
             // An alert's subject is its work session: Cataly's thread or not, by its category.
             let to_lead = routed(e, false)
@@ -507,40 +538,17 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             {
                 hub.lanes.pr_check_failed(key, &ticket).await?;
             }
-            for wait in DELIVER_RETRIES.iter().map(Some).chain([None]) {
-                let attempt = if wait.is_some() {
-                    Attempt::Inline
-                } else {
-                    Attempt::LastInline
-                };
-                match offer(&hub, e, &job, &executable, attempt).await {
-                    Ok(()) => break,
-                    Err(why) => {
-                        log::warn(
-                            "event not handed to a session",
-                            &[
-                                ("event", &e.id),
-                                ("error", &why),
-                                ("again", &(wait.is_some() || once_only(e))),
-                            ],
-                        );
-                        let Some(wait) = wait else {
-                            if once_only(e) {
-                                refused.push(e.id);
-                            }
-                            break;
-                        };
-                        tokio::select! {
-                            () = tokio::time::sleep(*wait) => {}
-                            _ = stop.changed() => return Ok(()),
-                        }
-                    }
-                }
+            if !retries.send(&hub, e, &job, &executable, 0).await && once_only(e) {
+                refused.push(e.id);
+            }
+            // Commit the prefix before a due retry can retire its marker.
+            if retries.next().is_some_and(|due| due <= Instant::now()) {
+                through = Some(e.id);
+                break;
             }
         }
-        if let Some(last) = page.through {
+        if let Some(last) = through {
             at = last;
-            retries.extend(refused.iter().copied().map(Retry::new));
             let write = LeadWrite::RoutePage {
                 through: at,
                 refused,
@@ -548,13 +556,14 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             hub.store.lead(write).await.map_err(|e| e.to_string())?;
             continue;
         }
-        let next = retries.front().map(|retry| retry.due);
+        let next = retries.next();
         tokio::select! {
             () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {}
             got = live.changed() => if got.is_err() { return Ok(()); },
             _ = stop.changed() => return Ok(()),
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
