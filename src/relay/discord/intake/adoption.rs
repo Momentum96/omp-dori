@@ -294,13 +294,23 @@ mod tests {
             }
             for offset in [-1, 0, 1] {
                 if first && !restarted {
-                    scope.first_snapshots.insert(room, message.seq() + offset);
+                    scope
+                        .first_snapshots
+                        .insert(room, 1..=message.seq() + offset);
                 }
                 let expected = match (first, restarted, direct, pending, original) {
                     (true, false, true, _, _) | (true, false, false, true, true) => offset >= 0,
                     _ => false,
                 };
                 assert_eq!(scope.in_snapshot(room, message, direct), expected);
+                if first && !restarted {
+                    let starter = message.seq() + offset;
+                    scope.first_snapshots.insert(room, starter..=starter);
+                }
+                assert_eq!(
+                    scope.in_snapshot(room, message, direct),
+                    expected && offset == 0
+                );
             }
         }
     }

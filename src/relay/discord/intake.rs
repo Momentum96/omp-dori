@@ -5,6 +5,7 @@
 //! answers, keeps questions in step with the lead's dialogs and drives the typing indicator.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -291,8 +292,8 @@ struct Scope {
     pending: adoption::Pending,
     /// The first active-thread listing of this run is done.
     listed_once: bool,
-    /// Only new threads baselined by this run's first listing, never saved cursors.
-    first_snapshots: HashMap<Snowflake, i64>,
+    /// Live IDs covered by a newly inserted baseline, never a saved cursor.
+    first_snapshots: HashMap<Snowflake, RangeInclusive<i64>>,
     /// Live passes must not overtake owner messages still undiscovered by REST.
     catching_up: HashMap<Snowflake, PendingRoom>,
     /// During scope recovery, following a thread is not proof that its history was read.
@@ -317,7 +318,7 @@ impl Scope {
     fn in_snapshot(&self, room: Snowflake, message: Snowflake, live: bool) -> bool {
         self.first_snapshots
             .get(&room)
-            .is_some_and(|&through| message.seq() <= through)
+            .is_some_and(|ids| ids.contains(&message.seq()))
             && (live || self.pending.has_original(room, message))
     }
 
@@ -1380,11 +1381,19 @@ impl<T: Runtime> Intake<T> {
             .await
             .map_err(HistoryError::Store)?;
         // A live thread update may have installed a cursor during the read.
-        if snapshot
-            && let RelayDone::NewBaseline(through) = result
-            && through > 0
-        {
-            self.scope().first_snapshots.insert(thread, through);
+        if let RelayDone::NewBaseline(through) = result {
+            let mut scope = self.scope();
+            if snapshot && through > 0 {
+                scope.first_snapshots.insert(thread, 1..=through);
+            } else if through == thread.seq()
+                && scope.listed.get(&parent).is_some_and(|p| {
+                    p.forum() && p.added_after.is_some_and(|after| through > after)
+                })
+            {
+                // A forum or media post shares its thread's ID. Never admit an
+                // older message across the boundary of a newly added watch.
+                scope.first_snapshots.insert(thread, through..=through);
+            }
         }
         Ok(())
     }

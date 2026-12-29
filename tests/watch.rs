@@ -827,6 +827,48 @@ fn a_new_watch_catches_up_its_active_threads_from_the_reload() {
     assert!(hub.stop().success());
 }
 
+/// A forum post created during a reload has the same ID as its thread. The
+/// older post also has a matching ID, but predates this watch.
+#[test]
+fn a_new_watch_keeps_the_live_forum_starter_only() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    fake.channel(NEW, 15, None);
+    fake.thread(THIRD, NEW);
+    let old = FakeDiscord::message(THIRD, THIRD.parse().unwrap(), OWNER, "before watch");
+    fake.put(old.clone());
+    hub.start();
+    intake_ready(&hub);
+
+    let probe = format!("/channels/{NEW}");
+    let held = fake.hold("GET", &probe);
+    let (room, id, original) = std::thread::scope(|scope| {
+        scope.spawn(|| reload_without_jobs(&hub, &[CH, NEW]));
+        fake.wait(WAIT, |f| f.calls("GET", &probe).pop());
+        let id = fresh(23);
+        let room = id.to_string();
+        fake.thread(&room, NEW);
+        let original = FakeDiscord::message(&room, id, OWNER, "during reload");
+        fake.put(original.clone());
+        held.send(()).unwrap();
+        (room, id, original)
+    });
+    let path = format!("/channels/{room}/messages");
+    fake.wait(WAIT, |f| f.calls("GET", &path).pop());
+    intake_ready(&hub);
+    assert_eq!(fake.bot_messages(&room), Vec::<Value>::new());
+    fake.gw(Gw::Dispatch("MESSAGE_CREATE", old));
+    fake.gw(Gw::Dispatch("MESSAGE_CREATE", original.clone()));
+    fake.gw(Gw::Dispatch("MESSAGE_CREATE", original));
+    dispatch_barrier(&fake);
+    let barrier = fresh(24);
+    fake.say(FakeDiscord::message(&room, barrier, OWNER, "barrier"));
+    answered(&fake, &room, barrier);
+    assert_eq!(replies_to(&fake, &room, id).len(), 1);
+    assert_eq!(fake.bot_messages(THIRD), Vec::<Value>::new());
+    assert!(hub.stop().success());
+}
+
 /// The REST snapshot can already include an owner message whose live dispatch is
 /// still on the way. Only the dispatch is evidence that it belongs to this session.
 #[test]
