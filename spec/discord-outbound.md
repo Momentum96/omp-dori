@@ -158,9 +158,11 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     not settle the request, including after an answer of uncertain outcome. A follow-up only
     partly posted is completed by the same text again with no room (a room named again must be
     the one it went to, which a part moved from a closed thread changes). Handling rounds also
-    resume refused or untried follow-ups, including timer and promise occurrences, after a restart
-    or while running. They keep the stored destination and nonces, skip confirmed parts and never
-    resume a follow-up with an uncertain or dropped part. A promise stays in its original room
+    resume refused or untried follow-ups, including final timer and promise replies, after a restart
+    or while running. Marked occurrence progress updates require a manual retry so they cannot
+    automatically appear after completion. Handling rounds keep the stored destination and nonces,
+    skip confirmed parts and never resume a follow-up with an uncertain or dropped part.
+    A promise stays in its original room
     even if that room refuses the bot. An occurrence does not settle the request. A message whose
     hand-off is in doubt (intake spec req. 50) may still be answered this way, and the lead's
     in-doubt notice says so. Reminders and the stop notice (35) name the operation, and a final

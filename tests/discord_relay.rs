@@ -6483,11 +6483,11 @@ fn a_refused_timer_answer_resumes_after_restart_without_settling_the_request() {
 }
 
 #[test]
-fn a_refused_timer_answer_retries_only_the_missing_progress_part() {
+fn a_refused_timer_answer_retries_only_the_missing_final_part_not_progress() {
     retry_timer_answer(true);
 }
 
-fn retry_timer_answer(progress: bool) {
+fn retry_timer_answer(multipart: bool) {
     let fake = FakeDiscord::start();
     let mut hub = tool_hub(&fake, &[]);
     hub.start();
@@ -6501,16 +6501,23 @@ fn retry_timer_answer(progress: bool) {
     assert!(!error, "{said}");
     let id = hub.until(WAIT, || timer_ids(&hub).into_iter().next());
     let mut refusals = [400; 64];
-    let text = if progress {
-        refusals[0] = 0;
+    let text = if multipart {
+        refusals[1] = 0;
         format!("{}reminder", "word ".repeat(600))
     } else {
         "reminder".into()
     };
     fake.script_in(CH, &refusals);
-    let call = json!({"op":"answer", "message":message, "id":id, "text":text, "progress":progress});
+    if multipart {
+        let (said, error) = lead.tool(&json!({
+            "op":"answer", "message":message, "id":id, "text":"checking", "progress":true
+        }));
+        assert!(error && said.contains("0 of 1 part(s) posted"), "{said}");
+        assert!(!said.contains("saved for automatic retry"), "{said}");
+    }
+    let call = json!({"op":"answer", "message":message, "id":id, "text":text});
     let (said, error) = lead.tool(&call);
-    let posted = if progress { "1 of 2" } else { "0 of 1" };
+    let posted = if multipart { "1 of 2" } else { "0 of 1" };
     assert!(error && said.contains(posted), "{said}");
     drop(lead);
     assert!(hub.stop().success());
@@ -6527,7 +6534,7 @@ fn retry_timer_answer(progress: bool) {
     let (mut lead, _) = LeadBridge::connect(&hub);
     let (said, error) = lead.tool(&call);
     assert!(!error && said.contains("already posted"), "{said}");
-    assert_eq!(fake.bot_messages(CH).len(), if progress { 2 } else { 1 });
+    assert_eq!(fake.bot_messages(CH).len(), if multipart { 2 } else { 1 });
     let (said, error) = lead.tool(&json!({"op":"answer", "message":message, "text":"answer"}));
     assert!(!error && said.contains("posted as its reply"), "{said}");
     assert!(hub.stop().success());

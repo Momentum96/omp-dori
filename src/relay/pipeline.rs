@@ -68,15 +68,13 @@ pub(crate) fn promise_outbox(suffix: &str) -> bool {
         .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// The other follow-ups use `~` plus the digest, including timer occurrences.
-/// Control receipts and restart results have their own recovery paths.
+/// Only unmarked follow-ups and final occurrences resume automatically. A progress
+/// digest cannot identify its final, so replaying progress could follow completion.
 pub(crate) fn follow_up_outbox(suffix: &str) -> bool {
-    promise_outbox(suffix)
-        || suffix
-            .strip_prefix(OCCURRENCE_PROGRESS)
-            .unwrap_or(suffix)
-            .strip_prefix('~')
-            .is_some_and(|hash| hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    suffix
+        .strip_prefix(PROMISE_OUTBOX)
+        .or_else(|| suffix.strip_prefix('~'))
+        .is_some_and(|hash| hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn outbox_hash(said: &str) -> String {

@@ -1657,7 +1657,8 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
          AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
          WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
          AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
-                        AND p.source BETWEEN h.message || '~' AND h.message || '~~' AND p.state = 'pending') \
+                         AND p.source BETWEEN h.message || '~' AND h.message || '~~' \
+                         AND instr(p.source, ?7) = 0 AND p.state = 'pending') \
          AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
                          AND p.source BETWEEN h.message || ?6 AND h.message || ?6 || '~' \
                          AND h.target = ?4 AND h.answer = 'abandoned' \
@@ -1674,6 +1675,7 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
             inbox::LEAD,
             super::coord::USAGE_RESET,
             PROGRESS_SUFFIX,
+            crate::relay::pipeline::OCCURRENCE_PROGRESS,
         ],
     )?;
     // Routing can outlive the proof. Only a queued 'handed' row can retry.
@@ -4027,8 +4029,8 @@ mod tests {
         for (suffix, automatic) in [
             ("~012345abcdef", true),
             ("~p012345abcdef", true),
-            ("~occurrence-progress~012345abcdef", true),
-            ("~occurrence-progress~p012345abcdef", true),
+            ("~occurrence-progress~012345abcdef", false),
+            ("~occurrence-progress~p012345abcdef", false),
             ("~restart", false),
             ("~superkit", false),
         ] {
@@ -4041,6 +4043,16 @@ mod tests {
                             ('discord','c',?1,1,'last','b',NULL,'pending',0,1,1)",
                     params![source, room, state, uncertain],
                 ).unwrap();
+                // A refused progress report cannot be matched to a final by its digest.
+                // It stays manual whatever the final's state, even after reopening.
+                if automatic {
+                    let marker = if suffix.starts_with("~p") { "~p" } else { "~" };
+                    reads.0.execute(
+                        "INSERT INTO outbox_parts (relay,room,source,idx,text,nonce,destination,state,uncertain,created_ms,updated_ms)
+                         VALUES ('discord','c',?1,0,'checking','c','thread','pending',0,1,1)",
+                        [format!("12~occurrence-progress{marker}abcdef012345")],
+                    ).unwrap();
+                }
                 for reopen in [false, true] {
                     if reopen {
                         reads = Reads(rusqlite::Connection::open(&path).unwrap());
