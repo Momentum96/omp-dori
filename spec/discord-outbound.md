@@ -157,7 +157,15 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     answer and, if final and posted in full, settles the request as posted. A progress answer does
     not settle the request, including after an answer of uncertain outcome. A follow-up only
     partly posted is completed by the same text again with no room (a room named again must be
-    the one it went to, which a part moved from a closed thread changes). A message whose
+    the one it went to, which a part moved from a closed thread changes). Handling rounds also
+    resume refused or untried follow-ups, including final timer and promise replies, after a restart
+    or while running. Occurrence progress, including older entries identified by a retained due
+    event, requires a manual retry before the occurrence's final reply is stored. A guidance
+    proposal can be posted only by the call that registers its approval, never by a retry round.
+    Handling rounds keep the stored destination and nonces,
+    skip confirmed parts and never resume a follow-up with an uncertain or dropped part.
+    A promise stays in its original room
+    even if that room refuses the bot. An occurrence does not settle the request. A message whose
     hand-off is in doubt (intake spec req. 50) may still be answered this way, and the lead's
     in-doubt notice says so. Reminders and the stop notice (35) name the operation, and a final
     message never counts as an answer for the stop gate. Once a request has a final answer posted

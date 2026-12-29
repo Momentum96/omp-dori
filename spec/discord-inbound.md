@@ -153,8 +153,9 @@ operator who configures the daemon (in practice the same person).
 24. Each queued item holds the raw owner message (at most 1 MiB), the conversation's read
     position at the moment of queueing, and the parent channel if the message came from a
     followed thread. The whole queue is capped at 256 MiB; when full, a new live event is not
-    queued, a catch-up read is marked owed (req. 23), and that read recovers the message. The
-    rejected message's conversation immediately stops advancing past live non-owner messages
+    queued, a catch-up read is marked owed (req. 23), and that read recovers messages above the
+    read position. It cannot recover an original already covered by the first snapshot (req. 33).
+    The rejected message's conversation immediately stops advancing past live non-owner messages
     (req. 29), including while thread discovery or that conversation's history read is failing.
     If history itself meets a full queue, that conversation stops before passing later messages.
     The read remains owed and retries with backoff until capacity returns. Until it completes,
@@ -171,9 +172,10 @@ operator who configures the daemon (in practice the same person).
     logged once and otherwise ignored; it never halts intake.
 26. The handler takes items oldest first by arrival. Within one conversation it always handles
     lower message IDs first. A queued item whose conversation has left scope is dropped.
-27. A queued message is delivered if it is not already recorded as delivered (req. 49) and it is
-    newer than the read position stored with it. This covers a message seen live that a catch-up
-    read missed because REST had not caught up yet.
+27. Never deliver a queued message already recorded as delivered (req. 49). Otherwise deliver it
+    if it is newer than the read position stored with it or is a live original under req. 33.
+    This covers both a live message not yet visible through REST and one visible there before
+    its dispatch.
 28. On start, each queued conversation waits for its own catch-up read, not for other rooms
     or the full thread list. A later thread lookup does not release an earlier queued message
     until the history preceding that message has been merged.
@@ -198,10 +200,17 @@ operator who configures the daemon (in practice the same person).
 32. The catch-up read stops at 100 pages (10 000 messages). Beyond that it does not move the read
     position, holds that conversation and alerts the owner, who may choose to rebaseline it to
     the newest message.
-33. Threads found at the first listing after start begin at their newest message. Threads that
-    appear later begin at whichever is newer: the thread's own ID (its creation time) or a
-    start-up mark derived from the daemon's start time. Messages in a thread created while the
-    daemon runs are therefore never skipped, and messages from before start-up are never replayed.
+33. Threads found at the first listing after start begin at their newest message. A position
+    newly set by that listing does not exclude a live owner `MESSAGE_CREATE` from the queue.
+    This requires the Gateway original, received directly or retained during a pending lookup,
+    not just an ID or history entry. It never rewinds the position or reopens a saved cursor.
+    For a newly watched forum or media channel, a baseline set to the thread ID after the watch
+    boundary admits only the matching live starter at that ID, never a pre-watch message.
+    Threads that appear later begin at whichever is newer: the thread's own ID (its creation time)
+    or a start-up mark derived from the daemon's start time. When `THREAD_CREATE` with
+    `newly_created: true` inserts the thread ID as the initial position for a watched forum or
+    media post, the matching live starter can still enter the queue once. Rediscovery and restart
+    do not grant this exception.
 34. A catch-up read that fails with 429, a 5xx status or a network error is retried with backoff
     starting at 2 s, doubling to 30 s. An out-of-order page keeps only that conversation waiting
     for a valid read. A 401 stops intake and reports it.

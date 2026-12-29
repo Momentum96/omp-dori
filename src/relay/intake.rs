@@ -29,7 +29,7 @@ pub(crate) const RETRY_START: Duration = Duration::from_secs(30);
 /// Leave time for the store and the reply within the CLI's 30-second call.
 const RESET_WAIT: Duration = Duration::from_secs(20);
 /// The handling round runs at least this often while work is open.
-const TICK: Duration = Duration::from_secs(3);
+pub(super) const TICK: Duration = Duration::from_secs(3);
 const IDLE_TICK: Duration = Duration::from_secs(30);
 
 /// Intake health (DISC-IN req. 60, MSG req. 15).
@@ -560,6 +560,7 @@ impl<T: Runtime> Round<T> {
         read_at: Instant,
     ) -> Result<Arrived, String> {
         let arrival = Arrival {
+            in_snapshot: false,
             room: room.into(),
             message: message.into(),
             seq,
@@ -616,12 +617,15 @@ impl<T: Runtime> Round<T> {
         let mut events = self.core.lead.follow();
         let mut turn = LeadTurn::Unknown;
         let end = loop {
-            self.round(shared, turn).await;
-            let tick = if turn == LeadTurn::Running || self.busy().await {
+            let retry = self.round(shared, turn).await;
+            let mut tick = if turn == LeadTurn::Running || self.busy().await {
                 TICK
             } else {
                 IDLE_TICK
             };
+            if let Some(at) = retry {
+                tick = tick.min(at.saturating_duration_since(Instant::now()));
+            }
             // The stop first: a wake-up ready beside it starts no new round.
             tokio::select! {
                 biased;
@@ -653,14 +657,13 @@ impl<T: Runtime> Round<T> {
             .read(move |r| {
                 Ok(r.queue_waiting(name)?
                     || !r.answers_open(name)?.is_empty()
-                    || !r.controls_posting(name)?.is_empty()
-                    || !r.restart_results_pending(name)?.is_empty())
+                    || !r.controls_posting(name)?.is_empty())
             })
             .await
             .unwrap_or(true)
     }
 
-    async fn round(&self, shared: &Shared, turn: LeadTurn) {
+    async fn round(&self, shared: &Shared, turn: LeadTurn) -> Option<Instant> {
         self.core.lead_answers(shared).await;
         // Keep the fence through the queue snapshot and its drain: releasing a room must
         // trigger a fresh snapshot, which includes the older messages just found by catch-up.
@@ -687,11 +690,15 @@ impl<T: Runtime> Round<T> {
                 &[("relay", &self.core.name), ("error", &e)],
             );
         }
-        if let Err(e) = self.core.answers(turn == LeadTurn::Ended).await {
-            log::warn(
-                "relay answers not posted",
-                &[("relay", &self.core.name), ("error", &e)],
-            );
+        match self.core.answers(turn == LeadTurn::Ended).await {
+            Ok(retry) => retry,
+            Err(e) => {
+                log::warn(
+                    "relay answers not posted",
+                    &[("relay", &self.core.name), ("error", &e)],
+                );
+                Some(Instant::now() + TICK)
+            }
         }
     }
 

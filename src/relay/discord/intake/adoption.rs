@@ -57,6 +57,12 @@ impl Candidate {
 pub(super) struct Pending(BTreeMap<Key, Candidate>);
 
 impl Pending {
+    pub(super) fn has_original(&self, room: Snowflake, message: Snowflake) -> bool {
+        self.0
+            .get(&(room, message))
+            .is_some_and(|entry| entry.live.is_some())
+    }
+
     pub(super) fn contains(&self, room: Snowflake) -> bool {
         self.first(room).is_some()
     }
@@ -269,6 +275,43 @@ impl<T: Runtime> Intake<T> {
 mod tests {
     use super::super::Scope;
     use super::*;
+
+    #[test]
+    fn only_a_live_original_can_cross_the_first_snapshot() {
+        let room = Snowflake::parse("700000000000000007").unwrap();
+        let message = Snowflake::parse("800000000000000003").unwrap();
+        let key = (room, message);
+        for bits in (0..32).chain((0..32).rev()) {
+            let mut scope = Scope::default();
+            let first = bits & 1 != 0;
+            let restarted = bits & 2 != 0;
+            let direct = bits & 4 != 0;
+            let pending = bits & 8 != 0;
+            let original = bits & 16 != 0;
+            if pending {
+                let raw = original.then(|| Arc::from("original"));
+                scope.pending.0.insert(key, Candidate::new(vec![], raw));
+            }
+            for offset in [-1, 0, 1] {
+                if first && !restarted {
+                    scope.snapshot(room, room, 1..=message.seq() + offset);
+                }
+                let expected = match (first, restarted, direct, pending, original) {
+                    (true, false, true, _, _) | (true, false, false, true, true) => offset >= 0,
+                    _ => false,
+                };
+                assert_eq!(scope.in_snapshot(room, message, direct), expected);
+                if first && !restarted {
+                    let starter = message.seq() + offset;
+                    scope.snapshot(room, room, starter..=starter);
+                }
+                assert_eq!(
+                    scope.in_snapshot(room, message, direct),
+                    expected && offset == 0
+                );
+            }
+        }
+    }
 
     #[test]
     fn only_a_merged_prefix_drains_through_a_renewed_read() {

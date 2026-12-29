@@ -2198,8 +2198,11 @@ impl<R: Runtime> Lead<R> {
         relay: Option<(Instant, Latency)>,
     ) -> Result<Receipt, String> {
         let called = Instant::now();
-        // Before the lock: a sleep waiting on it sees the lead busy again.
-        self.touch();
+        // A waking message must be visible to a sleep waiting on the same lock.
+        let waking = request.owner || request.urgent;
+        if waking {
+            self.touch();
+        }
         let (receipt, stored) = {
             let _one = self.flushing.lock().await;
             let session = self.current();
@@ -2208,7 +2211,14 @@ impl<R: Runtime> Lead<R> {
                 .mailbox
                 .deliver_as(&request, session.as_deref(), self.limits(), live)
                 .await?;
-            self.track_wake(stored, &request, Wake { called, relay });
+            if let Some(id) = stored {
+                if waking {
+                    self.track_wake(id, Wake { called, relay });
+                } else {
+                    // A refused quiet notice isn't activity, even when retried.
+                    self.touch();
+                }
+            }
             self.report(notes, sending).await;
             (receipt, stored)
         };
@@ -2227,13 +2237,11 @@ impl<R: Runtime> Lead<R> {
         Ok(self.mailbox.receipt(request.request_id, id).await)
     }
 
-    fn track_wake(&self, stored: Option<i64>, request: &Message, wake: Wake) {
-        if let Some(id) = stored.filter(|_| request.owner || request.urgent) {
-            let mut timing = self.timing.lock().unwrap_or_else(PoisonError::into_inner);
-            timing.queued.insert(id, wake);
-            if timing.queued.len() > WAKE_TIMESTAMPS {
-                timing.queued.pop_first();
-            }
+    fn track_wake(&self, id: i64, wake: Wake) {
+        let mut timing = self.timing.lock().unwrap_or_else(PoisonError::into_inner);
+        timing.queued.insert(id, wake);
+        if timing.queued.len() > WAKE_TIMESTAMPS {
+            timing.queued.pop_first();
         }
     }
 

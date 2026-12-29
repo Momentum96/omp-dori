@@ -218,6 +218,11 @@ pub(crate) enum LeadWrite {
         key: String,
         value: String,
     },
+    RoutePage {
+        through: i64,
+        refused: Vec<i64>,
+    },
+    RetireRetry(i64),
     /// The hub starts an OMP process on `file` immediately after `entry`.
     ProcessStart {
         file: String,
@@ -377,6 +382,30 @@ fn save_progress(
     Ok(LeadDone::Count(count))
 }
 
+pub(super) fn retire_retry(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<usize> {
+    tx.prepare_cached("DELETE FROM meta WHERE key = 'lead_retry:' || ?1")?
+        .execute([id])
+}
+
+fn set_meta(tx: &Transaction<'_>, key: &str, value: &str) -> rusqlite::Result<LeadDone> {
+    Ok(LeadDone::Count(tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?))
+}
+
+fn route_page(tx: &Transaction<'_>, through: i64, refused: &[i64]) -> rusqlite::Result<LeadDone> {
+    for id in refused {
+        tx.execute(
+            "INSERT INTO meta (key, value) \
+             SELECT 'lead_retry:' || id, id FROM events WHERE id = ?1 ON CONFLICT (key) DO NOTHING",
+            [id],
+        )?;
+    }
+    set_meta(tx, "lead_cursor", &through.to_string())
+}
+
 pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::Result<LeadDone> {
     Ok(match w {
         LeadWrite::StreamSave { name, spec } => LeadDone::Count(tx.execute(
@@ -393,11 +422,9 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
         LeadWrite::StreamRemove { name } => {
             LeadDone::Count(tx.execute("DELETE FROM stream_jobs WHERE name = ?1", [name])?)
         }
-        LeadWrite::Meta { key, value } => LeadDone::Count(tx.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2) \
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?),
+        LeadWrite::Meta { key, value } => set_meta(tx, key, value)?,
+        LeadWrite::RoutePage { through, refused } => route_page(tx, *through, refused)?,
+        LeadWrite::RetireRetry(id) => LeadDone::Count(retire_retry(tx, *id)?),
         LeadWrite::ProcessStart { file, entry } => {
             boundary(tx, &format!("{PROCESS_STARTS}{file}"), entry, None)?
         }
@@ -786,6 +813,13 @@ impl Reads {
         self.0
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
             .optional()
+    }
+
+    pub(crate) fn refused_events(&self) -> rusqlite::Result<Vec<i64>> {
+        let mut stmt = self.0.prepare(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key GLOB 'lead_retry:*' ORDER BY 1",
+        )?;
+        stmt.query_map([], |r| r.get(0))?.collect()
     }
 
     fn answer_bounds(&self, file: &str) -> rusqlite::Result<AnswerBounds> {

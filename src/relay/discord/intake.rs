@@ -5,6 +5,7 @@
 //! answers, keeps questions in step with the lead's dialogs and drives the typing indicator.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -291,11 +292,46 @@ struct Scope {
     pending: adoption::Pending,
     /// The first active-thread listing of this run is done.
     listed_once: bool,
+    /// Live IDs covered by a newly inserted baseline, never a saved cursor.
+    first_snapshots: HashMap<Snowflake, FirstSnapshot>,
     /// Live passes must not overtake owner messages still undiscovered by REST.
     catching_up: HashMap<Snowflake, PendingRoom>,
     /// During scope recovery, following a thread is not proof that its history was read.
     completed_threads: Option<HashSet<Snowflake>>,
     revision: u64,
+}
+
+struct FirstSnapshot {
+    /// The watch that supplied the baseline, even before discovery publishes the thread.
+    watch: Snowflake,
+    ids: RangeInclusive<i64>,
+    /// Only live owners overlapping the fixed first read, never subsequent traffic.
+    admitted: HashSet<Snowflake>,
+}
+
+impl Scope {
+    fn snapshot(&mut self, room: Snowflake, watch: Snowflake, ids: RangeInclusive<i64>) {
+        self.first_snapshots.insert(
+            room,
+            FirstSnapshot {
+                watch,
+                ids,
+                admitted: HashSet::new(),
+            },
+        );
+    }
+
+    /// A forum starter is the entire exception, even when it wasn't the owner's.
+    /// In a first listing, other originals can still arrive in either order.
+    fn consume_snapshot(&mut self, room: Snowflake, message: Snowflake, gate: Gate) {
+        if let Some(snapshot) = self.first_snapshots.get_mut(&room) {
+            if snapshot.ids == (message.seq()..=message.seq()) {
+                self.first_snapshots.remove(&room);
+            } else if gate == Gate::Owner {
+                snapshot.admitted.insert(message);
+            }
+        }
+    }
 }
 
 /// A pending history read survives thread discovery and is renewed by a later overflow.
@@ -310,6 +346,15 @@ struct PendingRoom {
 }
 
 impl Scope {
+    /// REST may see a message before its `MESSAGE_CREATE` reaches us. Keep the
+    /// cursor for history; only the actual Gateway original can cross it.
+    fn in_snapshot(&self, room: Snowflake, message: Snowflake, live: bool) -> bool {
+        self.first_snapshots
+            .get(&room)
+            .is_some_and(|s| s.ids.contains(&message.seq()) && !s.admitted.contains(&message))
+            && (live || self.pending.has_original(room, message))
+    }
+
     fn next_probe(&self) -> Option<(Snowflake, Instant)> {
         self.missing
             .iter()
@@ -986,6 +1031,9 @@ impl<T: Runtime> Intake<T> {
             scope
                 .threads
                 .retain(|_, parent| new.channels.contains(parent));
+            scope
+                .first_snapshots
+                .retain(|_, snapshot| new.channels.contains(&snapshot.watch));
             scope.lookups.clear();
         }
         let applied = Snowflake::at_ms(applied_ms) - 1;
@@ -1074,9 +1122,10 @@ impl<T: Runtime> Intake<T> {
         let mut turn = LeadTurn::Unknown;
         let mut typed = None;
         let end = loop {
-            if let Err(stop) = self.round(turn).await {
-                break stop;
-            }
+            let retry = match self.round(turn).await {
+                Ok(retry) => retry,
+                Err(stop) => break stop,
+            };
             self.typing(turn, &mut typed).await;
             let typing = self.typing_wait(turn, typed);
             let mut tick = if typing.is_some() || self.busy().await {
@@ -1085,6 +1134,9 @@ impl<T: Runtime> Intake<T> {
                 IDLE_TICK
             };
             if let Some((_, at)) = self.scope().next_probe() {
+                tick = tick.min(at.saturating_duration_since(Instant::now()));
+            }
+            if let Some(at) = retry {
                 tick = tick.min(at.saturating_duration_since(Instant::now()));
             }
             self.shared.set(|h| h.last_round_ms = Some(now_ms()));
@@ -1167,7 +1219,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// The handling round: catch-up when owed, the queue, answers and questions.
-    async fn round(self: &Arc<Self>, turn: LeadTurn) -> Result<(), Stop> {
+    async fn round(self: &Arc<Self>, turn: LeadTurn) -> Result<Option<Instant>, Stop> {
         self.retry_watch().await?;
         if self.catch_up_pending()
             || self
@@ -1185,11 +1237,16 @@ impl<T: Runtime> Intake<T> {
             log::warn("Discord queue not drained", &[("error", &e)]);
         }
         self.pipeline.lead_answers(&self.shared).await;
-        if let Err(e) = self.pipeline.answers(turn == LeadTurn::Ended).await {
-            log::warn("Discord answers not posted", &[("error", &e)]);
-        }
+        let retry = self
+            .pipeline
+            .answers(turn == LeadTurn::Ended)
+            .await
+            .unwrap_or_else(|e| {
+                log::warn("Discord answers not posted", &[("error", &e)]);
+                Some(Instant::now() + TICK)
+            });
         self.sync_cards().await;
-        Ok(())
+        Ok(retry)
     }
 
     /// How long until typing shows again: `None` when no turn runs or the turn is past
@@ -1318,8 +1375,7 @@ impl<T: Runtime> Intake<T> {
                 }
                 scope.listed.get(&parent).and_then(|p| p.added_after)
             };
-            let room = thread.to_string();
-            if !known.contains(&room) && !self.scope().pending.contains(thread) {
+            if !known.contains(&thread.to_string()) && !self.scope().pending.contains(thread) {
                 let position = if let Some(after) = since {
                     thread.seq().max(after)
                 } else if first {
@@ -1332,21 +1388,52 @@ impl<T: Runtime> Intake<T> {
                 } else {
                     thread.seq().max(Snowflake::at_ms(self.started_ms))
                 };
-                // The first owner event can arrive while the newest-message read runs.
-                if !self.scope().pending.contains(thread) {
-                    self.write(RelayWrite::Baseline {
-                        relay: NAME.into(),
-                        room,
-                        position,
-                        parent: Some(parent.to_string()),
-                    })
-                    .await
-                    .map_err(HistoryError::Store)?;
-                }
+                self.baseline_thread(thread, parent, position, first && since.is_none())
+                    .await?;
             }
             threads.insert(thread, parent);
         }
         self.replace_threads(threads);
+        Ok(())
+    }
+
+    /// Serialize the final pending check and publication with live admission,
+    /// without holding admission across the Discord read.
+    async fn baseline_thread(
+        &self,
+        thread: Snowflake,
+        parent: Snowflake,
+        position: i64,
+        snapshot: bool,
+    ) -> Result<(), HistoryError> {
+        let _admission = self.admission.lock().await;
+        if self.scope().pending.contains(thread) {
+            return Ok(());
+        }
+        let result = self
+            .write(RelayWrite::Baseline {
+                relay: NAME.into(),
+                room: thread.to_string(),
+                position,
+                parent: Some(parent.to_string()),
+            })
+            .await
+            .map_err(HistoryError::Store)?;
+        // A live thread update may have installed a cursor during the read.
+        if let RelayDone::NewBaseline(through) = result {
+            let mut scope = self.scope();
+            if snapshot && through > 0 {
+                scope.snapshot(thread, parent, 1..=through);
+            } else if through == thread.seq()
+                && scope.listed.get(&parent).is_some_and(|p| {
+                    p.forum() && p.added_after.is_some_and(|after| through > after)
+                })
+            {
+                // A forum or media post shares its thread's ID. Never admit an
+                // older message across the boundary of a newly added watch.
+                scope.snapshot(thread, parent, through..=through);
+            }
+        }
         Ok(())
     }
 
@@ -1716,7 +1803,7 @@ impl<T: Runtime> Intake<T> {
             }
             Gate::Owner => {
                 let admission = self.admission.lock().await;
-                let thread_parent = {
+                let (thread_parent, in_snapshot) = {
                     let mut scope = self.scope();
                     if read_at.is_some()
                         && let Some(before) =
@@ -1727,9 +1814,13 @@ impl<T: Runtime> Intake<T> {
                         scope.fence(room, parent, Some(before.min(message.seq())));
                         return false;
                     }
-                    scope.thread_parent(room, parent)
+                    (
+                        scope.thread_parent(room, parent),
+                        scope.in_snapshot(room, message, read_at.is_some()),
+                    )
                 };
                 let arrival = Arrival {
+                    in_snapshot,
                     room: room.to_string(),
                     message: message.to_string(),
                     seq: message.seq(),
@@ -1749,6 +1840,9 @@ impl<T: Runtime> Intake<T> {
                         self.flag(true).await;
                         return false;
                     }
+                    Ok(_) if in_snapshot => {
+                        self.scope().consume_snapshot(room, message, Gate::Owner);
+                    }
                     Ok(_) => {}
                 }
             }
@@ -1762,6 +1856,15 @@ impl<T: Runtime> Intake<T> {
         let Some((message, channel)) = types::ids(&raw) else {
             return;
         };
+        // A non-owner starter can arrive before the active listing is published,
+        // or while an earlier owner still fences this channel.
+        if message == channel && types::gate(&raw, &self.owners) == Gate::Pass {
+            let _admission = self.admission.lock().await;
+            let mut scope = self.scope();
+            if !scope.pending.has_original(channel, message) {
+                scope.consume_snapshot(channel, message, Gate::Pass);
+            }
+        }
         let room = {
             let scope = self.scope();
             if scope.pending.contains(channel) {
@@ -1805,7 +1908,10 @@ impl<T: Runtime> Intake<T> {
             .and_then(Value::as_bool)
             == Some(true);
         if kind == "THREAD_DELETE" || archived {
-            self.scope().threads.remove(&thread);
+            let _admission = self.admission.lock().await;
+            let mut scope = self.scope();
+            scope.threads.remove(&thread);
+            scope.first_snapshots.remove(&thread);
             return;
         }
         let Some(parent) = parent else {
@@ -1823,20 +1929,40 @@ impl<T: Runtime> Intake<T> {
             }
             fresh
         };
-        if fresh
-            && let Err(e) = self
-                .write(RelayWrite::Baseline {
-                    relay: NAME.into(),
-                    room: thread.to_string(),
-                    position: thread.seq().max(Snowflake::at_ms(self.started_ms)),
-                    parent: Some(parent.to_string()),
-                })
-                .await
+        if !fresh {
+            return;
+        }
+        match self
+            .write(RelayWrite::Baseline {
+                relay: NAME.into(),
+                room: thread.to_string(),
+                position: thread.seq().max(Snowflake::at_ms(self.started_ms)),
+                parent: Some(parent.to_string()),
+            })
+            .await
         {
-            log::warn("Discord thread baseline not saved", &[("error", &e)]);
-            self.shared.set(|h| h.last_error = Some(e));
-            self.flag(true).await;
-            self.wake.notify_one();
+            // THREAD_CREATE also announces existing threads the bot can now see.
+            Ok(RelayDone::NewBaseline(id))
+                if id == thread.seq()
+                    && kind == "THREAD_CREATE"
+                    && data["newly_created"] == true =>
+            {
+                let mut scope = self.scope();
+                if scope
+                    .listed
+                    .get(&parent)
+                    .is_some_and(|p| p.forum() && p.added_after.is_none_or(|after| id > after))
+                {
+                    scope.snapshot(thread, parent, id..=id);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn("Discord thread baseline not saved", &[("error", &e)]);
+                self.shared.set(|h| h.last_error = Some(e));
+                self.flag(true).await;
+                self.wake.notify_one();
+            }
         }
     }
 

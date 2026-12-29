@@ -749,10 +749,11 @@ fn recover(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Recovery> {
 
 fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     super::host::maintain(tx, now)?;
-    super::relay::maintain(tx, now)?;
     let pruned =
         "FROM events WHERE at_ms < ?1 AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?2";
     let cutoff = (now - EVENT_KEEP_MS, EVENT_KEEP_MIN);
+    super::relay::expire_progress(tx, pruned, cutoff)?;
+    super::relay::maintain(tx, now)?;
     let mut files = tx
         .prepare(&format!(
             "SELECT body_path {pruned} AND body_path IS NOT NULL"
@@ -760,6 +761,11 @@ fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
         .query_map(cutoff, |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     tx.execute(&format!("DELETE {pruned}"), cutoff)?;
+    tx.execute(
+        "DELETE FROM meta WHERE key GLOB 'lead_retry:*' \
+         AND NOT EXISTS (SELECT 1 FROM events WHERE id = meta.value)",
+        [],
+    )?;
     let old = "FROM job_runs AS r WHERE r.state IN ('applied', 'broken') AND r.started_ms < ?1 \
                AND r.id < (SELECT MAX(id) FROM job_runs WHERE job = r.job)";
     {
@@ -778,6 +784,32 @@ fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pruning_retires_only_retries_whose_event_is_gone() {
+        use crate::store::lead::LeadWrite;
+        use crate::store::tests::{event, open_temp};
+        let (store, _writer, _dir) = open_temp("retry-pruning");
+        let events = (0..=EVENT_KEEP_MIN)
+            .map(|_| event("hub", "timer.fired", &[]))
+            .collect();
+        let stored = store.append_events(events).await.unwrap();
+        let first = stored.first().unwrap().id;
+        let last = stored.last().unwrap().id;
+        store
+            .lead(LeadWrite::RoutePage {
+                through: last,
+                refused: vec![first, last],
+            })
+            .await
+            .unwrap();
+        store.maintain(EVENT_KEEP_MS + 2).await.unwrap();
+        let pending = store
+            .read(crate::store::Reads::refused_events)
+            .await
+            .unwrap();
+        assert_eq!(pending, [last]);
+    }
 
     #[test]
     fn registration_stops_at_failure_or_cancellation_without_losing_the_prefix() {

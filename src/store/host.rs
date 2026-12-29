@@ -894,6 +894,16 @@ fn insert(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitte
     }
     let target = inbox_target(&a.target, &a.sender, a.identity.as_deref());
     if let Some(identity) = &a.identity {
+        // A retry ends with admission, not with the later (possibly uncertain) OMP write.
+        if !a.owner
+            && matches!(a.sender.as_str(), HUB_SENDER | WATCH_SENDER)
+            && let Some(event) = identity
+                .strip_prefix("event:")
+                .or_else(|| Some(identity.strip_prefix("job:")?.rsplit_once(":event:")?.1))
+            && let Ok(id) = event.parse::<i64>()
+        {
+            super::lead::retire_retry(tx, id)?;
+        }
         if identity.starts_with(LATEST_PREFIX) {
             tx.prepare_cached(RETIRE_LATEST)?
                 .execute(params![target, identity, now])?;
@@ -1617,6 +1627,74 @@ mod tests {
             owner: true,
             identity: identity.map(Into::into),
         })
+    }
+
+    #[test]
+    fn admission_retires_refused_events_atomically() -> Result<(), crate::store::StoreError> {
+        use crate::store::lead::{LeadWrite, write};
+        let dir = crate::sys::fs::tests::scratch("refused-events");
+        let path = dir.join("cataly.db");
+        let mut db = rusqlite::Connection::open(&path)?;
+        crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
+        db.execute_batch(
+            "INSERT INTO meta VALUES ('lead_cursor','0');
+             INSERT INTO events(id,at_ms,job,subject,kind,severity,text,urgent,dry)
+             VALUES (1,1,'hub','timer','timer.fired','info','one',1,0),
+                    (2,1,'hub','job','stream.line','info','two',1,0);",
+        )?;
+        for restart in [false, true] {
+            for (id, target, identity) in [(1, LEAD, "event:1"), (2, "lane", "job:r:event:2")] {
+                let states = ["refused", "pending", "sent", "in_doubt", "delivered"];
+                for state in states.into_iter().chain(states.into_iter().rev()) {
+                    db.execute_batch(
+                        "DELETE FROM inbox; DELETE FROM meta WHERE key GLOB 'lead_retry:*';",
+                    )?;
+                    let tx = db.transaction()?;
+                    let page = LeadWrite::RoutePage {
+                        through: 2,
+                        refused: vec![id],
+                    };
+                    write(&tx, &page, 1)?;
+                    tx.commit()?;
+                    let sender = if target == LEAD {
+                        HUB_SENDER
+                    } else {
+                        WATCH_SENDER
+                    };
+                    let note = Admit {
+                        target: target.into(),
+                        request_id: None,
+                        digest: "d".into(),
+                        sender: sender.into(),
+                        text: "event".into(),
+                        urgent: true,
+                        owner: false,
+                        identity: Some(identity.into()),
+                    };
+                    let tx = db.transaction()?;
+                    super::admit(&tx, &note, 2)?;
+                    if state == "refused" {
+                        tx.rollback()?;
+                    } else {
+                        tx.execute("UPDATE inbox SET state=?1", [state])?;
+                        tx.commit()?;
+                    }
+                    if restart {
+                        db = rusqlite::Connection::open(&path)?;
+                    }
+                    let reads = Reads(db);
+                    assert_eq!(reads.meta("lead_cursor")?.as_deref(), Some("2"));
+                    let expected = if state == "refused" { vec![id] } else { vec![] };
+                    assert_eq!(
+                        reads.refused_events()?,
+                        expected,
+                        "{target} {state} {restart}"
+                    );
+                    db = reads.0;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

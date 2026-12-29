@@ -870,7 +870,7 @@ mod tests {
         migrate(&mut conn, &backup).unwrap();
         let reads = crate::store::Reads(conn);
         assert_eq!(reads.waiting_deliveries(10).unwrap().len(), 0);
-        assert_eq!(reads.restart_results_pending("discord").unwrap().len(), 0);
+        assert_eq!(reads.report_pending("discord").unwrap().len(), 0);
     }
 
     #[test]

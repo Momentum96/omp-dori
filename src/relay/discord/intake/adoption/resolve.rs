@@ -133,7 +133,7 @@ impl<T: Runtime> Intake<T> {
         if !self.settings().follow_threads {
             return Ok(());
         }
-        if self.admitted(key).await? {
+        if self.admitted(key).await? && !self.scope().in_snapshot(room, message, false) {
             return Ok(());
         }
         let Some(parent) = self.parent(key).await? else {
