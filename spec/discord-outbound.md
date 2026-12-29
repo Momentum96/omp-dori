@@ -159,8 +159,10 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     partly posted is completed by the same text again with no room (a room named again must be
     the one it went to, which a part moved from a closed thread changes). Handling rounds also
     resume refused or untried follow-ups, including final timer and promise replies, after a restart
-    or while running. Marked occurrence progress updates require a manual retry so they cannot
-    automatically appear after completion. Handling rounds keep the stored destination and nonces,
+    or while running. Occurrence progress, including older entries identified by a retained due
+    event, requires a manual retry before the occurrence's final reply is stored. A guidance
+    proposal can be posted only by the call that registers its approval, never by a retry round.
+    Handling rounds keep the stored destination and nonces,
     skip confirmed parts and never resume a follow-up with an uncertain or dropped part.
     A promise stays in its original room
     even if that room refuses the bot. An occurrence does not settle the request. A message whose
