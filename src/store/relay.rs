@@ -408,6 +408,8 @@ pub(crate) enum RelayWrite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RelayDone {
     Done,
+    /// The position this baseline inserted, possibly capped by the arrival queue.
+    NewBaseline(i64),
     /// Only the first writer of a lead hand-off can report the owner's return.
     NewLeadHandoff,
     /// The previous and current owner times from one writer transaction.
@@ -929,10 +931,11 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
             position,
             parent,
         } => {
-            let below: Option<i64> = tx.query_row(
-                "SELECT MIN(seq) - 1 FROM arrival_queue WHERE relay = ?1 AND room = ?2",
+            let (below, known): (Option<i64>, bool) = tx.query_row(
+                "SELECT MIN(seq) - 1, EXISTS(SELECT 1 FROM positions WHERE relay = ?1 AND room = ?2) \
+                 FROM arrival_queue WHERE relay = ?1 AND room = ?2",
                 params![relay, room],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let position = below.map_or(*position, |b| b.min(*position));
             // A previously followed thread may only now have a verified Discord parent.
@@ -945,7 +948,11 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
                  AND positions.parent IS NULL AND excluded.parent IS NOT NULL",
                 params![relay, room, position, parent, now],
             )?;
-            Ok(RelayDone::Done)
+            Ok(if known {
+                RelayDone::Done
+            } else {
+                RelayDone::NewBaseline(position)
+            })
         }
         RelayWrite::Pass { relay, room, seq } => {
             advance(tx, relay, room, *seq, now).map(|()| RelayDone::Done)
@@ -3183,7 +3190,7 @@ mod tests {
             position: 10,
             parent: None,
         };
-        r(base).await.unwrap();
+        assert_eq!(r(base).await.unwrap(), RelayDone::NewBaseline(10));
         // Not newer than the position: handled; first copy wins; duplicate ignored.
         assert_eq!(
             r(arrive("c", 9)).await.unwrap(),
@@ -3615,17 +3622,22 @@ mod tests {
         );
         // A room without a position starts just below its first queued message.
         store.relay(arrive("t", 50)).await.unwrap();
-        store
-            .relay(RelayWrite::Baseline {
-                relay: "discord".into(),
-                room: "t".into(),
-                position: 70,
-                parent: None,
-            })
-            .await
-            .unwrap();
+        let baseline = |parent| RelayWrite::Baseline {
+            relay: "discord".into(),
+            room: "t".into(),
+            position: 70,
+            parent,
+        };
+        // Arrival already won. Even filling in the parent isn't a new snapshot.
+        for parent in [None, Some("p".into()), Some("p".into())] {
+            assert_eq!(
+                store.relay(baseline(parent)).await.unwrap(),
+                RelayDone::Done
+            );
+        }
         let pos = store.read(|q| q.positions("discord")).await.unwrap();
         assert_eq!(pos[0].position, 49);
+        assert_eq!(pos[0].parent.as_deref(), Some("p"));
         store
             .relay(RelayWrite::Reset {
                 relay: "discord".into(),

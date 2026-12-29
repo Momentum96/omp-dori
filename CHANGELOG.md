@@ -4,6 +4,8 @@
 
 - If a session's inbox keeps refusing a timer, promise reminder or other once-only
   event, Cataly retries it across restarts without holding up later events.
+- Discord no longer skips a live owner message that already appeared in a
+  thread's first history snapshot. Older history stays skipped.
 
 ## 0.3.3 (2026-12-29)
 
