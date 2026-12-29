@@ -890,17 +890,13 @@ fn live_thread_order(kind: u64, linked: bool, thread_first: bool) {
     fake.say(FakeDiscord::message(&room, barrier, OWNER, "barrier"));
     answered(&fake, &room, barrier);
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-    let delivered = hub.until(WAIT, || {
-        let ids = deliveries_in(&db, &room);
-        ids.contains(&barrier).then_some(ids)
-    });
     assert_eq!(
-        delivered,
+        wait_for_delivery(&hub, &db, &room, barrier),
         [first, barrier],
         "kind={kind} linked={linked} thread_first={thread_first}"
     );
     if linked {
-        hub.until(WAIT, || (deliveries_in(&db, NEW) == [thread]).then_some(()));
+        assert_eq!(wait_for_delivery(&hub, &db, NEW, thread), [thread]);
     }
     assert!(hub.stop().success());
     // Count the actual inputs: one response can cover joined requests.
@@ -957,6 +953,7 @@ fn forum_starter_excluded(restart: bool) {
     let next = fresh(24);
     fake.say(FakeDiscord::message(&room, next, OWNER, "next post"));
     answered(&fake, &room, next);
+    wait_for_delivery(&hub, &db, &room, next);
     assert!(hub.stop().success());
     assert_eq!(deliveries_in(&db, &room), [next]);
 }
@@ -1053,7 +1050,8 @@ fn first_snapshot(during_listing: bool) {
     let barrier = fresh(3);
     fake.say(FakeDiscord::message(THIRD, barrier, OWNER, "barrier"));
     answered(&fake, THIRD, barrier);
-    assert_eq!(thread_deliveries(&db), [live, barrier]);
+    let delivered = wait_for_delivery(&hub, &db, THIRD, barrier);
+    assert_eq!(delivered, [live, barrier]);
     assert!(hub.stop().success());
     hub.start();
     intake_ready(&hub);
@@ -1066,7 +1064,8 @@ fn first_snapshot(during_listing: bool) {
     let next = fresh(4);
     fake.say(FakeDiscord::message(THIRD, next, OWNER, "after restart"));
     answered(&fake, THIRD, next);
-    assert_eq!(thread_deliveries(&db), [live, barrier, next]);
+    let delivered = wait_for_delivery(&hub, &db, THIRD, next);
+    assert_eq!(delivered, [live, barrier, next]);
     assert!(hub.stop().success());
 }
 
@@ -1345,6 +1344,20 @@ fn snowflake(row: &rusqlite::Row<'_>) -> rusqlite::Result<u64> {
 
 fn thread_deliveries(db: &rusqlite::Connection) -> Vec<u64> {
     deliveries_in(db, THIRD)
+}
+
+// Discord can see the reply before the hub commits the handoff. Wait only for
+// the marker, then let the caller check the complete sequence in that read.
+fn wait_for_delivery(
+    hub: &TestHub,
+    db: &rusqlite::Connection,
+    room: &str,
+    marker: u64,
+) -> Vec<u64> {
+    hub.until(WAIT, || {
+        let ids = deliveries_in(db, room);
+        ids.contains(&marker).then_some(ids)
+    })
 }
 
 fn deliveries_in(db: &rusqlite::Connection, room: &str) -> Vec<u64> {
