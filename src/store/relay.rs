@@ -1113,16 +1113,7 @@ fn write_superkit(
             RelayDone::Done
         }
         Err(why) => {
-            write_marks(
-                tx,
-                &RelayWrite::Answer {
-                    relay: relay.clone(),
-                    room: room.clone(),
-                    message: message.clone(),
-                    answer: "dropped".into(),
-                },
-                now,
-            )?;
+            write_answer(tx, relay, room, message, "dropped", now)?;
             RelayDone::ControlUnpostable(why.clone())
         }
     };
@@ -1476,7 +1467,8 @@ fn write_replies(
             }
             tx.execute(
                 "UPDATE handoffs SET answer = CASE WHEN EXISTS (SELECT 1 FROM outbox_parts \
-                 WHERE relay = ?1 AND room = ?2 AND source = ?3 AND uncertain = 1) \
+                 WHERE relay = ?1 AND room = ?2 AND source = ?3 \
+                 AND (uncertain = 1 OR (turn = 0 AND state = 'dropped'))) \
                  THEN 'abandoned' ELSE 'posted' END, updated_ms = ?4 WHERE relay = ?1 AND room = ?2 \
                  AND message = ?3 AND NOT EXISTS (SELECT 1 FROM outbox_parts WHERE relay = ?1 \
                  AND room = ?2 AND source = ?3 AND state = 'pending')",
@@ -1543,6 +1535,54 @@ fn failed_turn(
     Ok(RelayDone::FailedMessages(messages))
 }
 
+fn write_answer(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    message: &str,
+    answer: &str,
+    now: i64,
+) -> rusqlite::Result<RelayDone> {
+    if answer == "abandoned" {
+        // A preview without its live approval registration has no sendable suffix.
+        tx.execute(
+            "UPDATE outbox_parts SET state = 'dropped', retry_done = 1, updated_ms = ?4 \
+             WHERE relay = ?1 AND room = ?2 AND source = ?3 AND state = 'pending' \
+             AND (uncertain = 1 OR (turn = 0 AND EXISTS (SELECT 1 FROM outbox_parts d \
+                 WHERE d.relay = ?1 AND d.room = ?2 AND d.source = ?3 AND d.idx = 0 \
+                 AND instr(d.text, ?5) = 1)))",
+            params![relay, room, message, now, crate::relay::guidance::HEADER],
+        )?;
+    }
+    if answer == "dropped" {
+        tx.execute(
+            "UPDATE outbox_parts SET state = 'dropped', updated_ms = ?4 WHERE relay = ?1 \
+             AND room = ?2 AND (source = ?3 OR source BETWEEN ?3 || '~' AND ?3 || '~~') \
+             AND state = 'pending'",
+            params![relay, room, message, now],
+        )?;
+    }
+    // An unsafe part is terminal, not its suffix. Keep the delivery in the
+    // ordered posting queue until no part is pending. PartDone preserves doubt.
+    tx.execute(
+        "UPDATE handoffs SET answer = CASE WHEN ?4 = 'abandoned' AND EXISTS (\
+           SELECT 1 FROM outbox_parts WHERE relay = ?1 AND room = ?2 AND source = ?3 \
+           AND state = 'pending') THEN 'posting' ELSE ?4 END, updated_ms = ?5 \
+         WHERE relay = ?1 AND room = ?2 AND message = ?3",
+        params![relay, room, message, answer, now],
+    )?;
+    // A joined request settles with the confirmed combined reply.
+    if answer == "posted" {
+        end_progress(tx, relay, room, message, now)?;
+        tx.execute(
+            "UPDATE owed_replies SET settled_ms = ?4 WHERE relay = ?1 AND room = ?2 \
+             AND message = ?3 AND settled_ms IS NULL",
+            params![relay, room, message, now],
+        )?;
+    }
+    Ok(RelayDone::Done)
+}
+
 fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::Result<RelayDone> {
     match change {
         RelayWrite::Answer {
@@ -1550,46 +1590,7 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             room,
             message,
             answer,
-        } => {
-            if answer == "abandoned" {
-                // A preview without its live approval registration has no sendable suffix.
-                tx.execute(
-                    "UPDATE outbox_parts SET state = 'dropped', retry_done = 1, updated_ms = ?4 \
-                     WHERE relay = ?1 AND room = ?2 AND source = ?3 AND state = 'pending' \
-                     AND (uncertain = 1 OR (turn = 0 AND EXISTS (SELECT 1 FROM outbox_parts d \
-                         WHERE d.relay = ?1 AND d.room = ?2 AND d.source = ?3 AND d.idx = 0 \
-                         AND instr(d.text, ?5) = 1)))",
-                    params![relay, room, message, now, crate::relay::guidance::HEADER],
-                )?;
-            }
-            if answer == "dropped" {
-                tx.execute(
-                    "UPDATE outbox_parts SET state = 'dropped', updated_ms = ?4 WHERE relay = ?1 \
-                     AND room = ?2 AND (source = ?3 OR source BETWEEN ?3 || '~' AND ?3 || '~~') \
-                     AND state = 'pending'",
-                    params![relay, room, message, now],
-                )?;
-            }
-            // An unsafe part is terminal, not its suffix. Keep the delivery in the
-            // ordered posting queue until no part is pending. PartDone preserves doubt.
-            tx.execute(
-                "UPDATE handoffs SET answer = CASE WHEN ?4 = 'abandoned' AND EXISTS (\
-                   SELECT 1 FROM outbox_parts WHERE relay = ?1 AND room = ?2 AND source = ?3 \
-                   AND state = 'pending') THEN 'posting' ELSE ?4 END, updated_ms = ?5 \
-                 WHERE relay = ?1 AND room = ?2 AND message = ?3",
-                params![relay, room, message, answer, now],
-            )?;
-            // A joined request settles with the confirmed combined reply.
-            if answer == "posted" {
-                end_progress(tx, relay, room, message, now)?;
-                tx.execute(
-                    "UPDATE owed_replies SET settled_ms = ?4 WHERE relay = ?1 AND room = ?2 \
-                     AND message = ?3 AND settled_ms IS NULL",
-                    params![relay, room, message, now],
-                )?;
-            }
-            Ok(RelayDone::Done)
-        }
+        } => write_answer(tx, relay, room, message, answer, now),
         RelayWrite::Question {
             relay,
             room,
@@ -1855,18 +1856,6 @@ impl Reads {
         message: &str,
     ) -> rusqlite::Result<bool> {
         restart_result_allowed(&self.0, relay, room, message)
-    }
-
-    /// Restart results ready to post or retry beside the ordinary reply outbox.
-    pub(crate) fn restart_results_pending(&self, relay: &str) -> rusqlite::Result<Vec<HandoffRow>> {
-        let mut stmt = self.0.prepare(&format!(
-            "SELECT {HANDOFF_COLUMNS} FROM restart_follow_ups f JOIN handoffs USING (relay, room, message) \
-             WHERE relay = ?1 AND f.inbox_id IS NOT NULL AND EXISTS (SELECT 1 FROM outbox_parts p \
-             WHERE p.relay = f.relay AND p.room = f.room AND p.source = f.message || ?2 AND p.state = 'pending') \
-             ORDER BY created_ms, seq"
-        ))?;
-        stmt.query_map(params![relay, RESTART_RESULT_SUFFIX], handoff_from_row)?
-            .collect()
     }
 
     pub(crate) fn failed_hold<'a>(
@@ -2342,8 +2331,11 @@ impl Reads {
              ) p CROSS JOIN handoffs h ON h.relay = ?1 AND h.room = p.room \
              AND h.message = substr(p.source, 1, instr(p.source, '~') - 1) \
              WHERE h.target = ?2 AND h.state IN ('handed', 'delivered', 'in_doubt') \
-             AND (instr(p.source, ?3) > 0 OR instr(p.source, ?4) > 0 OR p.source = h.message || ?6 OR (\
-                 h.answer NOT IN ('posting', 'dropped') AND {RESUMABLE})) \
+             AND CASE WHEN p.source = h.message || ?6 THEN EXISTS (\
+                 SELECT 1 FROM restart_follow_ups f WHERE f.relay = h.relay AND f.room = h.room \
+                 AND f.message = h.message AND f.inbox_id IS NOT NULL) \
+             ELSE instr(p.source, ?3) > 0 OR instr(p.source, ?4) > 0 \
+                 OR (h.answer <> 'dropped' AND {RESUMABLE}) END \
              ORDER BY h.created_ms, h.seq, p.created_ms, p.first"
         ))?;
         let mut rows = stmt.query(params![
@@ -2354,7 +2346,6 @@ impl Reads {
             crate::relay::guidance::HEADER,
             RESTART_RESULT_SUFFIX
         ])?;
-        let restarts = self.restart_results_pending(relay)?;
         let mut pending = Vec::new();
         while let Some(row) = rows.next()? {
             let source: String = row.get(9)?;
@@ -2366,7 +2357,7 @@ impl Reads {
                 Report::Progress
             } else if suffix.starts_with(FINAL_SUFFIX) {
                 Report::Final
-            } else if suffix == RESTART_RESULT_SUFFIX && restarts.contains(&h) {
+            } else if suffix == RESTART_RESULT_SUFFIX {
                 Report::Restart
             } else if crate::relay::pipeline::follow_up_outbox(suffix) {
                 Report::FollowUp

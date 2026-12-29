@@ -347,6 +347,23 @@ struct Delivery {
 }
 
 impl Delivery {
+    fn warn_retry(&mut self, message: &str, part: Option<i64>, why: &str) {
+        if self.stuck {
+            return;
+        }
+        self.stuck = true;
+        match part {
+            None => log::warn(
+                "where the answer goes is not known yet; retrying",
+                &[("message", &message), ("reason", &why)],
+            ),
+            Some(idx) => log::warn(
+                "answer part not posted; retrying with the same nonce",
+                &[("message", &message), ("part", &idx), ("reason", &why)],
+            ),
+        }
+    }
+
     // Timing only paces attempts. The durable part states decide whether a retry is safe.
     fn defer_follow_up(&mut self, now: Instant) -> Instant {
         let (due, backoff) = self.retry.get_or_insert_with(|| {
@@ -694,8 +711,11 @@ impl<T: Runtime> Core<T> {
                 .post_parts(control, &control.message, false, None)
                 .await?;
         }
-        let posting = self.store_answers(turn_over).await?;
-        self.post_answers(posting).await
+        // A transcript read can fail after other replies were stored. Drain the
+        // durable queue even then; the failed read still needs another round.
+        let stored = self.store_answers(turn_over).await;
+        let posted = self.post_answers(!matches!(stored, Ok(false))).await;
+        stored.and(posted)
     }
 
     /// Posts the answers being posted, one delivery at a time in request order (DISC-OUT req. 28).
@@ -745,9 +765,11 @@ impl<T: Runtime> Core<T> {
             if *self.stop.borrow() {
                 break;
             }
+            // A continuation temporarily sets an abandoned answer to posting.
+            // It supersedes progress, not the pending replacement for turn zero.
             if h.answer == "dropped"
-                || (matches!(report, Report::Progress | Report::Final)
-                    && matches!(h.answer.as_str(), "posting" | "posted"))
+                || (report == Report::Progress && h.answer == "posting")
+                || (matches!(report, Report::Progress | Report::Final) && h.answer == "posted")
             {
                 self.drop_answer(&h.room, source).await?;
                 continue;
@@ -1253,12 +1275,7 @@ impl<T: Runtime> Core<T> {
         match self.target(h, parts).await {
             Ok(target) => Some(target),
             Err(why) => {
-                if !std::mem::replace(&mut delivery.stuck, true) {
-                    log::warn(
-                        "where the answer goes is not known yet; retrying",
-                        &[("message", &h.message), ("reason", &why)],
-                    );
-                }
+                delivery.warn_retry(&h.message, None, &why);
                 None
             }
         }
@@ -1369,16 +1386,7 @@ impl<T: Runtime> Core<T> {
                 PartOutcome::Rejected(why)
                 | PartOutcome::Closed(why)
                 | PartOutcome::Uncertain(why) => {
-                    if !std::mem::replace(&mut delivery.stuck, true) {
-                        log::warn(
-                            "answer part not posted; retrying with the same nonce",
-                            &[
-                                ("message", &h.message),
-                                ("part", &part.idx),
-                                ("reason", &why),
-                            ],
-                        );
-                    }
+                    delivery.warn_retry(&h.message, Some(part.idx), &why);
                     return Ok(false);
                 }
             }
@@ -4090,11 +4098,9 @@ fn keep_only(deliveries: &mut HashMap<Key, Delivery>, still: &HashSet<(&String, 
     deliveries.retain(|(room, source), d| d.retry.is_some() || still.contains(&(room, source)));
 }
 
-/// A part given up in doubt is never confirmed by successfully posting the suffix.
+/// Posting a continuation cannot confirm a dropped part of the original answer.
 fn unresolved(parts: &[PartRow]) -> bool {
-    parts
-        .iter()
-        .any(|p| p.turn == 0 && p.uncertain && p.state == "dropped")
+    parts.iter().any(|p| p.turn == 0 && p.state == "dropped")
 }
 
 /// Whether the answer is posted once its parts up to `idx` are: none of the answer's parts after it
