@@ -1,10 +1,12 @@
 //! What reaches the lead without the owner writing (DESIGN 6.1 routing, 12.2 C3): events of the
 //! kinds the lead acts on, delivered through its inbox (urgent wakes, quiet waits).
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::Hub;
 use crate::host::inbox::{HUB_SENDER, Message, WATCH_SENDER};
@@ -50,8 +52,9 @@ const BODY_INLINE: usize = 64 * 1024;
 const DELIVER_RETRIES: [std::time::Duration; 3] = [
     std::time::Duration::from_secs(1),
     std::time::Duration::from_secs(2),
-    std::time::Duration::from_secs(4),
+    RETRY_INTERVAL,
 ];
+const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(4);
 
 /// This detail is for the responsible session, not the job's public destinations.
 fn initial_ci(e: &EventRecord) -> Option<String> {
@@ -105,29 +108,36 @@ fn job_route(e: &EventRecord) -> JobRoute<'_> {
     JobRoute::default()
 }
 
+// Quiet progress has a full report log. Keep its latest pending update, not a
+// backlog. A turn's unposted final words carry a body and must reach the lead.
+fn progress(e: &EventRecord) -> bool {
+    e.kind == EventKind::WorkMessage.name() && !e.urgent && e.body.is_none()
+}
+
+fn once_only(e: &EventRecord) -> bool {
+    !progress(e) && e.kind != EventKind::Digest.name()
+}
+
 async fn deliver(
     hub: &Hub,
     e: &EventRecord,
     job: &JobRoute<'_>,
     text: String,
 ) -> Result<(), String> {
-    // Quiet progress has a full report log. Keep its latest pending update, not a
-    // backlog. A turn's unposted final words carry a body and must reach the lead.
-    let progress = e.kind == EventKind::WorkMessage.name() && !e.urgent && e.body.is_none();
-    let sender = if progress || job.watch.is_some() {
+    let sender = if progress(e) || job.watch.is_some() {
         WATCH_SENDER
     } else {
         HUB_SENDER
     };
-    let identity = if progress || e.kind == EventKind::Digest.name() {
+    let identity = if once_only(e) {
+        format!("event:{}", e.id)
+    } else {
         format!(
             "{}{}:{}",
             crate::store::host::LATEST_PREFIX,
             e.kind,
             e.subject
         )
-    } else {
-        format!("event:{}", e.id)
     };
     let mut message = Message {
         sender: sender.into(),
@@ -362,6 +372,69 @@ fn promise_reply(text: &mut String, fields: Option<&str>) {
     );
 }
 
+enum Attempt {
+    Inline,
+    LastInline,
+    Deferred,
+}
+
+async fn offer(
+    hub: &Hub,
+    e: &EventRecord,
+    job: &JobRoute<'_>,
+    executable: &std::path::Path,
+    attempt: Attempt,
+) -> Result<(), String> {
+    let text = match report_files(&hub.store, e).await {
+        Ok(files) => text_of(e, executable, files.as_ref()),
+        Err(why) if matches!(attempt, Attempt::Inline) => return Err(why),
+        Err(why) => {
+            if matches!(attempt, Attempt::LastInline) {
+                log::warn(
+                    "report files not read",
+                    &[("event", &e.id), ("error", &why)],
+                );
+            }
+            format!(
+                "{}\nThe report attachments could not be read; nothing was posted.",
+                text_of(e, executable, None)
+            )
+        }
+    };
+    Box::pin(deliver(hub, e, job, text)).await
+}
+
+/// Give fresh pages a turn between retries, even if one refusal never clears.
+async fn retry_one(
+    hub: &Hub,
+    executable: &std::path::Path,
+    retries: &mut VecDeque<(Instant, i64)>,
+) -> Result<(), String> {
+    let Some((_, id)) = retries.pop_front_if(|(due, _)| *due <= Instant::now()) else {
+        return Ok(());
+    };
+    let event = hub
+        .store
+        .read(move |r| r.event(id))
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(e) = event
+        && offer(hub, &e, &job_route(&e), executable, Attempt::Deferred)
+            .await
+            .is_err()
+    {
+        retries.push_back((Instant::now() + RETRY_INTERVAL, id));
+    } else {
+        // Admission clears the key itself. A retired watch or a pruned
+        // event after a rollback can also finish without an admission.
+        hub.store
+            .lead(LeadWrite::RetireRetry(id))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Hand each change to one session. The cursor also passes the unchanged observations.
 pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
     let mut live = hub.jobs.stream().subscribe();
@@ -369,7 +442,16 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
     let candidates = TO_LEAD.map(EventKind::name);
     let kinds = Arc::new(serde_json::to_string(&candidates).map_err(|e| e.to_string())?);
     let executable = std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))?;
+    let mut retries: VecDeque<_> = hub
+        .store
+        .read(crate::store::Reads::refused_events)
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|id| (Instant::now() + RETRY_INTERVAL, id))
+        .collect();
     loop {
+        retry_one(&hub, &executable, &mut retries).await?;
         let selected = Arc::clone(&kinds);
         let page = hub
             .store
@@ -377,6 +459,7 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             .await
             .map_err(|e| e.to_string())?;
         let some_threads = hub.config().lead_takes_some_lane_threads();
+        let mut refused = Vec::new();
         for e in &page.events {
             // An alert's subject is its work session: Cataly's thread or not, by its category.
             let to_lead = routed(e, false)
@@ -401,29 +484,13 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             {
                 hub.lanes.pr_check_failed(key, &ticket).await?;
             }
-            // A store read or inbox write that failed may pass: retry under the same identity
-            // before advancing the cursor. A persistent file lookup failure must not hide the
-            // report text or pretend its attachments were delivered.
             for wait in DELIVER_RETRIES.iter().map(Some).chain([None]) {
-                let delivered = async {
-                    let text = match report_files(&hub.store, e).await {
-                        Ok(files) => text_of(e, &executable, files.as_ref()),
-                        Err(why) if wait.is_none() => {
-                            log::warn(
-                                "report files not read",
-                                &[("event", &e.id), ("error", &why)],
-                            );
-                            format!(
-                                "{}\nThe report attachments could not be read; nothing was posted.",
-                                text_of(e, &executable, None)
-                            )
-                        }
-                        Err(why) => return Err(why),
-                    };
-                    Box::pin(deliver(&hub, e, &job, text)).await
-                }
-                .await;
-                match delivered {
+                let attempt = if wait.is_some() {
+                    Attempt::Inline
+                } else {
+                    Attempt::LastInline
+                };
+                match offer(&hub, e, &job, &executable, attempt).await {
                     Ok(()) => break,
                     Err(why) => {
                         log::warn(
@@ -431,10 +498,15 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
                             &[
                                 ("event", &e.id),
                                 ("error", &why),
-                                ("again", &wait.is_some()),
+                                ("again", &(wait.is_some() || once_only(e))),
                             ],
                         );
-                        let Some(wait) = wait else { break };
+                        let Some(wait) = wait else {
+                            if once_only(e) {
+                                refused.push(e.id);
+                            }
+                            break;
+                        };
                         tokio::select! {
                             () = tokio::time::sleep(*wait) => {}
                             _ = stop.changed() => return Ok(()),
@@ -445,14 +517,18 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
         }
         if let Some(last) = page.through {
             at = last;
-            let write = LeadWrite::Meta {
-                key: "lead_cursor".into(),
-                value: at.to_string(),
+            let due = Instant::now() + RETRY_INTERVAL;
+            retries.extend(refused.iter().map(|&id| (due, id)));
+            let write = LeadWrite::RoutePage {
+                through: at,
+                refused,
             };
             hub.store.lead(write).await.map_err(|e| e.to_string())?;
             continue;
         }
+        let next = retries.front().map(|&(due, _)| due);
         tokio::select! {
+            () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {}
             got = live.changed() => if got.is_err() { return Ok(()); },
             _ = stop.changed() => return Ok(()),
         }
@@ -622,6 +698,24 @@ mod tests {
             urgent: false,
             dry: false,
             fields: fields.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn only_once_only_notices_can_outlive_a_refused_page() {
+        for (kind, urgent, body, retry) in [
+            (EventKind::TimerFired, true, None, true),
+            (EventKind::PromiseDue, true, None, true),
+            (EventKind::WorkEnded, false, None, true),
+            (EventKind::WorkMessage, true, None, true),
+            (EventKind::WorkMessage, false, Some("final"), true),
+            (EventKind::WorkMessage, false, None, false),
+            (EventKind::Digest, false, None, false),
+        ] {
+            let mut e = record(kind, None);
+            e.urgent = urgent;
+            e.body = body.map(str::to_owned);
+            assert_eq!(once_only(&e), retry, "{e:?}");
         }
     }
 

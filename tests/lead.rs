@@ -578,6 +578,72 @@ fn a_timer_that_fired_before_a_crash_does_not_fire_again() {
     assert!(hub.stop().success());
 }
 
+/// Refuse one timer until a later page reaches the inbox, beyond all inline retries.
+fn refused_timer(restart: bool) {
+    let mut hub = awake_hub(&[], "");
+    hub.start();
+    assert!(hub.stop().success());
+    let db = store(&hub);
+    let timer = |name: &str| {
+        db.execute(
+            "INSERT INTO events (at_ms,job,subject,kind,severity,text,urgent,dry)
+             VALUES (?1,'hub',?2,'timer.fired','info',?2,0,0)",
+            rusqlite::params![now_ms(), name],
+        )
+        .unwrap();
+        db.last_insert_rowid()
+    };
+    let first = timer("refused");
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300)
+         INSERT INTO events (at_ms,job,subject,kind,severity,text,urgent,dry)
+         SELECT ?1,'job','job','run.done','info','done',0,0 FROM n",
+        [now_ms()],
+    )
+    .unwrap();
+    let last = timer("accepted");
+    db.execute_batch(&format!(
+        "CREATE TRIGGER refuse_timer BEFORE INSERT ON inbox
+         WHEN NEW.identity='event:{first}' BEGIN SELECT RAISE(ABORT,'refused'); END;"
+    ))
+    .unwrap();
+    let copies = |id| {
+        db.query_row(
+            "SELECT count(*) FROM inbox WHERE target='lead' AND identity=?1",
+            [format!("event:{id}")],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    hub.start();
+    hub.until(Duration::from_secs(20), || {
+        (copies(last) == 1).then_some(())
+    });
+    assert_eq!(copies(first), 0);
+    if restart {
+        hub.crash();
+    }
+    db.execute_batch("DROP TRIGGER refuse_timer").unwrap();
+    if restart {
+        hub.start();
+    }
+    hub.until(Duration::from_secs(20), || {
+        (copies(first) == 1).then_some(())
+    });
+    assert_eq!((copies(first), copies(last)), (1, 1));
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_refused_timer_retries_without_blocking_later_pages() {
+    refused_timer(false);
+}
+
+#[test]
+fn a_refused_timer_survives_restart_without_repeating_later_events() {
+    refused_timer(true);
+}
+
 /// The hub works from the real location of its state directory. On macOS `/tmp` and `/var/folders`
 /// sit behind a symlink into `/private`; a transcript path recorded through that symlink differs
 /// from its real location, the exact-resume check refused it, and the lead started a fresh session

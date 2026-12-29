@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- If a session's inbox keeps refusing a timer, promise reminder or other once-only
+  event, Cataly retries it across restarts without holding up later events.
+
 ## 0.3.3 (2026-12-29)
 
 - Cataly asks work sessions to follow your original request through all authorized

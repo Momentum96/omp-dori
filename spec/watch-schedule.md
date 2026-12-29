@@ -338,8 +338,11 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      message's retention cannot be restarted, the timer does not fire and is tried again a minute later; a
      message gone meanwhile (a relay reset) is named as gone in the event instead of offered for an answer.
      A failed event, with the removal or move it commits with, is tried again a minute later. An event the
-     lead's inbox did not take is offered again, under its once-only identity, after 1, 2 and 4 s. With no timer
-     kept the timer task waits for a new one, not for a clock.
+     lead's inbox did not take is offered again, under its once-only identity, after 1, 2 and 4 s.
+     If still refused, it stays due for another offer every 4 s while the event is kept, across
+     restarts. Later events can pass it. This does not repeat an uncertain delivery or replay
+     replaceable progress and digest notes. With no timer kept the timer task waits for a new one,
+     not for a clock.
 75f. A timer naming an owner message can be cancelled without a reason only after a confirmed follow-up in
      the answer's room, newer than the timer and the latest watched promise on that request. An
      unconfirmed send cannot establish follow-through. Otherwise the lead posts its result
