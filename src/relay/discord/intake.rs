@@ -293,12 +293,45 @@ struct Scope {
     /// The first active-thread listing of this run is done.
     listed_once: bool,
     /// Live IDs covered by a newly inserted baseline, never a saved cursor.
-    first_snapshots: HashMap<Snowflake, RangeInclusive<i64>>,
+    first_snapshots: HashMap<Snowflake, FirstSnapshot>,
     /// Live passes must not overtake owner messages still undiscovered by REST.
     catching_up: HashMap<Snowflake, PendingRoom>,
     /// During scope recovery, following a thread is not proof that its history was read.
     completed_threads: Option<HashSet<Snowflake>>,
     revision: u64,
+}
+
+struct FirstSnapshot {
+    /// The watch that supplied the baseline, even before discovery publishes the thread.
+    watch: Snowflake,
+    ids: RangeInclusive<i64>,
+    /// Only live owners overlapping the fixed first read, never subsequent traffic.
+    admitted: HashSet<Snowflake>,
+}
+
+impl Scope {
+    fn snapshot(&mut self, room: Snowflake, watch: Snowflake, ids: RangeInclusive<i64>) {
+        self.first_snapshots.insert(
+            room,
+            FirstSnapshot {
+                watch,
+                ids,
+                admitted: HashSet::new(),
+            },
+        );
+    }
+
+    /// A forum starter is the entire exception, even when it wasn't the owner's.
+    /// In a first listing, other originals can still arrive in either order.
+    fn consume_snapshot(&mut self, room: Snowflake, message: Snowflake, gate: Gate) {
+        if let Some(snapshot) = self.first_snapshots.get_mut(&room) {
+            if snapshot.ids == (message.seq()..=message.seq()) {
+                self.first_snapshots.remove(&room);
+            } else if gate == Gate::Owner {
+                snapshot.admitted.insert(message);
+            }
+        }
+    }
 }
 
 /// A pending history read survives thread discovery and is renewed by a later overflow.
@@ -318,7 +351,7 @@ impl Scope {
     fn in_snapshot(&self, room: Snowflake, message: Snowflake, live: bool) -> bool {
         self.first_snapshots
             .get(&room)
-            .is_some_and(|ids| ids.contains(&message.seq()))
+            .is_some_and(|s| s.ids.contains(&message.seq()) && !s.admitted.contains(&message))
             && (live || self.pending.has_original(room, message))
     }
 
@@ -998,12 +1031,9 @@ impl<T: Runtime> Intake<T> {
             scope
                 .threads
                 .retain(|_, parent| new.channels.contains(parent));
-            let Scope {
-                threads,
-                first_snapshots,
-                ..
-            } = &mut *scope;
-            first_snapshots.retain(|thread, _| threads.contains_key(thread));
+            scope
+                .first_snapshots
+                .retain(|_, snapshot| new.channels.contains(&snapshot.watch));
             scope.lookups.clear();
         }
         let applied = Snowflake::at_ms(applied_ms) - 1;
@@ -1384,7 +1414,7 @@ impl<T: Runtime> Intake<T> {
         if let RelayDone::NewBaseline(through) = result {
             let mut scope = self.scope();
             if snapshot && through > 0 {
-                scope.first_snapshots.insert(thread, 1..=through);
+                scope.snapshot(thread, parent, 1..=through);
             } else if through == thread.seq()
                 && scope.listed.get(&parent).is_some_and(|p| {
                     p.forum() && p.added_after.is_some_and(|after| through > after)
@@ -1392,7 +1422,7 @@ impl<T: Runtime> Intake<T> {
             {
                 // A forum or media post shares its thread's ID. Never admit an
                 // older message across the boundary of a newly added watch.
-                scope.first_snapshots.insert(thread, through..=through);
+                scope.snapshot(thread, parent, through..=through);
             }
         }
         Ok(())
@@ -1764,7 +1794,7 @@ impl<T: Runtime> Intake<T> {
             }
             Gate::Owner => {
                 let admission = self.admission.lock().await;
-                let thread_parent = {
+                let (thread_parent, in_snapshot) = {
                     let mut scope = self.scope();
                     if read_at.is_some()
                         && let Some(before) =
@@ -1775,10 +1805,13 @@ impl<T: Runtime> Intake<T> {
                         scope.fence(room, parent, Some(before.min(message.seq())));
                         return false;
                     }
-                    scope.thread_parent(room, parent)
+                    (
+                        scope.thread_parent(room, parent),
+                        scope.in_snapshot(room, message, read_at.is_some()),
+                    )
                 };
                 let arrival = Arrival {
-                    in_snapshot: self.scope().in_snapshot(room, message, read_at.is_some()),
+                    in_snapshot,
                     room: room.to_string(),
                     message: message.to_string(),
                     seq: message.seq(),
@@ -1798,11 +1831,8 @@ impl<T: Runtime> Intake<T> {
                         self.flag(true).await;
                         return false;
                     }
-                    Ok(_) if message == room => {
-                        let mut scope = self.scope();
-                        if scope.first_snapshots.get(&room) == Some(&(room.seq()..=room.seq())) {
-                            scope.first_snapshots.remove(&room);
-                        }
+                    Ok(_) if in_snapshot => {
+                        self.scope().consume_snapshot(room, message, Gate::Owner);
                     }
                     Ok(_) => {}
                 }
@@ -1817,6 +1847,15 @@ impl<T: Runtime> Intake<T> {
         let Some((message, channel)) = types::ids(&raw) else {
             return;
         };
+        // A non-owner starter can arrive before the active listing is published,
+        // or while an earlier owner still fences this channel.
+        if message == channel && types::gate(&raw, &self.owners) == Gate::Pass {
+            let _admission = self.admission.lock().await;
+            let mut scope = self.scope();
+            if !scope.pending.has_original(channel, message) {
+                scope.consume_snapshot(channel, message, Gate::Pass);
+            }
+        }
         let room = {
             let scope = self.scope();
             if scope.pending.contains(channel) {
@@ -1860,7 +1899,10 @@ impl<T: Runtime> Intake<T> {
             .and_then(Value::as_bool)
             == Some(true);
         if kind == "THREAD_DELETE" || archived {
-            self.scope().threads.remove(&thread);
+            let _admission = self.admission.lock().await;
+            let mut scope = self.scope();
+            scope.threads.remove(&thread);
+            scope.first_snapshots.remove(&thread);
             return;
         }
         let Some(parent) = parent else {
@@ -1902,7 +1944,7 @@ impl<T: Runtime> Intake<T> {
                     .get(&parent)
                     .is_some_and(|p| p.forum() && p.added_after.is_none_or(|after| id > after))
                 {
-                    scope.first_snapshots.insert(thread, id..=id);
+                    scope.snapshot(thread, parent, id..=id);
                 }
             }
             Ok(_) => {}
