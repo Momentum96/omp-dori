@@ -107,8 +107,9 @@ pub(crate) fn check() -> Result<(), String> {
     check_at(&link()?)
 }
 
-/// Why `found`, read at `link`, is not this binary's bridge. A bridge of another version is what
-/// an update or rollback leaves under a hub that has not restarted since, so it names both.
+/// Why `found`, read at `link`, is not this binary's bridge. An update or rollback leaves another
+/// release's bridge under a hub that has not restarted since, so a differing `VERSION` line is
+/// quoted beside this binary's version. Any file can carry that line: it does not identify `found`.
 fn mismatch(link: &Path, found: &[u8]) -> String {
     let own = env!("CARGO_PKG_VERSION");
     let text = String::from_utf8_lossy(found);
@@ -122,8 +123,9 @@ fn mismatch(link: &Path, found: &[u8]) -> String {
     let link = link.display();
     match other {
         Some(other) => format!(
-            "the bridge at {link} is not this version's (it is {other}, this is {own}); if Cataly \
-             was just updated or rolled back, restart the hub; otherwise see `cataly status --install`"
+            "the bridge at {link} is not this version's (the file declares VERSION {other}, this \
+             binary is {own}); if Cataly was just updated or rolled back, restart the hub; \
+             otherwise see `cataly status --install`"
         ),
         None => {
             format!("the bridge at {link} is not this version's; see `cataly status --install`")
@@ -296,15 +298,22 @@ mod tests {
     }
 
     #[test]
-    fn another_versions_bridge_is_named_with_the_restart() {
+    fn another_declared_version_is_quoted_with_a_conditional_restart() {
         let link = Path::new("cataly.ts");
-        let other = SOURCE.replacen("0.0.0-source", "0.0.1", 1);
-        let said = mismatch(link, other.as_bytes());
-        assert!(
-            said.contains("not this version's (it is 0.0.1, this is"),
-            "{said}"
-        );
-        assert!(said.contains("restart the hub"), "{said}");
+        let own = env!("CARGO_PKG_VERSION");
+        let declared = format!("file declares VERSION 0.0.1, this binary is {own}");
+        let release = SOURCE.replacen("0.0.0-source", "0.0.1", 1);
+        let foreign = "foreign\nconst VERSION = \"0.0.1\";\n";
+        for found in [release.as_str(), foreign] {
+            let said = mismatch(link, found.as_bytes());
+            for part in [
+                declared.as_str(),
+                "if Cataly was just updated or rolled back, restart the hub",
+                "otherwise see `cataly status --install`",
+            ] {
+                assert!(said.contains(part), "{said}");
+            }
+        }
         for same_or_unknown in [file().as_bytes(), b"const VERSION = \"x\";", b"foreign"] {
             let said = mismatch(link, same_or_unknown);
             assert!(said.contains("not this version's; see"), "{said}");

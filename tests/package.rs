@@ -648,7 +648,8 @@ fn an_old_hub_over_a_newer_package_names_the_restart() {
     assert!(!out.status.success(), "{}", text(&out));
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(
-        said.contains(&format!("it is {v2}, this is {V1}")) && said.contains("restart the hub"),
+        said.contains(&format!("file declares VERSION {v2}, this binary is {V1}"))
+            && said.contains("restart the hub"),
         "{said}"
     );
     let out = run_with(&hub, &binary, &["status", "--install", "--json"]);
