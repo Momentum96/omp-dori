@@ -107,6 +107,30 @@ pub(crate) fn check() -> Result<(), String> {
     check_at(&link()?)
 }
 
+/// Why `found`, read at `link`, is not this binary's bridge. A bridge of another version is what
+/// an update or rollback leaves under a hub that has not restarted since, so it names both.
+fn mismatch(link: &Path, found: &[u8]) -> String {
+    let own = env!("CARGO_PKG_VERSION");
+    let text = String::from_utf8_lossy(found);
+    let other = text
+        .lines()
+        .find_map(|line| line.strip_prefix("const VERSION = \"")?.split_once('"'))
+        .map(|(version, _)| version)
+        .filter(|version| {
+            *version != own && crate::sys::release::Version::parse(version).is_some()
+        });
+    let link = link.display();
+    match other {
+        Some(other) => format!(
+            "the bridge at {link} is not this version's (it is {other}, this is {own}); if Cataly \
+             was just updated or rolled back, restart the hub; otherwise see `cataly status --install`"
+        ),
+        None => {
+            format!("the bridge at {link} is not this version's; see `cataly status --install`")
+        }
+    }
+}
+
 /// A running Windows hub can outlive a removed bridge. Only the installed runtime may
 /// restore its missing copy, using the same lock and release receipt as hub startup.
 /// Health checks stay read-only; an existing foreign or modified file is never replaced.
@@ -136,10 +160,7 @@ fn check_at(link: &Path) -> Result<(), String> {
         .and_then(|file| file.take(expected.len() as u64 + 1).read_to_end(&mut text))
         .map_err(|e| format!("the bridge link {} is broken ({e}); {hint}", link.display()))?;
     if text != expected {
-        return Err(format!(
-            "the bridge at {} is not this version's; {hint}",
-            link.display()
-        ));
+        return Err(mismatch(link, &text));
     }
     Ok(())
 }
@@ -147,14 +168,13 @@ fn check_at(link: &Path) -> Result<(), String> {
 #[cfg(windows)]
 fn check_at(link: &Path) -> Result<(), String> {
     use crate::sys::fs::{FsError, read_private};
+    use crate::sys::release::EXTENSION_MAX;
 
-    let expected = file().as_bytes();
-    match read_private(link, expected.len() as u64) {
-        Ok(Some(found)) if found == expected => Ok(()),
-        Ok(Some(_)) | Err(FsError::TooLarge { .. }) => Err(format!(
-            "the bridge at {} is not this version's; see `cataly status --install`",
-            link.display()
-        )),
+    // Another version's bridge can be longer; it is read whole to name that version.
+    match read_private(link, EXTENSION_MAX) {
+        Ok(Some(found)) if found == file().as_bytes() => Ok(()),
+        Ok(Some(found)) => Err(mismatch(link, &found)),
+        Err(FsError::TooLarge { .. }) => Err(mismatch(link, &[])),
         Ok(None) => Err(format!(
             "the bridge at {} is missing; see `cataly status --install`",
             link.display()
@@ -273,6 +293,22 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, expected).unwrap();
         assert!(check_at(&link).unwrap_err().contains("not the bridge link"));
+    }
+
+    #[test]
+    fn another_versions_bridge_is_named_with_the_restart() {
+        let link = Path::new("cataly.ts");
+        let other = SOURCE.replacen("0.0.0-source", "0.0.1", 1);
+        let said = mismatch(link, other.as_bytes());
+        assert!(
+            said.contains("not this version's (it is 0.0.1, this is"),
+            "{said}"
+        );
+        assert!(said.contains("restart the hub"), "{said}");
+        for same_or_unknown in [file().as_bytes(), b"const VERSION = \"x\";", b"foreign"] {
+            let said = mismatch(link, same_or_unknown);
+            assert!(said.contains("not this version's; see"), "{said}");
+        }
     }
 
     #[test]

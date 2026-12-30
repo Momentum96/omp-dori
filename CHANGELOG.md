@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- When an update or rollback replaced Cataly's files under a running hub, the refused
+  chat start now names both versions and says to restart the hub.
+- `cataly status --install` now checks npm and Bun installs. It used to report that
+  another install was running or that no version was active, and to suggest
+  `install.sh`. It now also reports a hub still running another version.
+
 ## 0.3.4 (2026-12-30)
 
 - Cataly automatically retries missed follow-ups, including final timer and
