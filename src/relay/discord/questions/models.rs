@@ -45,8 +45,12 @@ fn channel_refusal(room: &Result<bool, String>, lang: Language) -> Option<&'stat
     match room {
         Ok(true) => None,
         Ok(false) => Some(match lang {
-            Language::Korean => "현재 설정된 상황판 채널에서 모델 버튼을 다시 열어 주세요.",
-            Language::English => "Open Models in the currently configured ops channel.",
+            Language::Korean => {
+                "상황판 채널이나 설정된 서버의 감시 채널에서 모델을 다시 열어 주세요."
+            }
+            Language::English => {
+                "Open Models in the ops channel or a watched channel of the configured server."
+            }
         }),
         Err(error) => {
             log::warn(
@@ -118,6 +122,26 @@ impl<T: Runtime> Intake<T> {
         Ok(press.channel == channel)
     }
 
+    /// A watched room of the configured server, where `/board` opens these controls.
+    fn watched_model_room(&self, press: &Press) -> bool {
+        let guild = self.jobs.ctx().config.borrow().discord.guild;
+        guild.is_some() && press.guild == guild && self.command_allowed(press.channel)
+    }
+
+    /// The first page of running sessions, for `/board models` sent from `guild`.
+    pub(in crate::relay::discord) fn models_page(
+        &self,
+        guild: Option<Snowflake>,
+        lang: Language,
+    ) -> Value {
+        let home = self.jobs.ctx().config.borrow().discord.guild;
+        // A choice from this list would be refused there.
+        if let Some(text) = channel_refusal(&Ok(home.is_some() && guild == home), lang) {
+            return line(text);
+        }
+        Value::Object(ui::targets(&self.model_targets(), 0, lang))
+    }
+
     fn authorized_model_press(
         &self,
         press: &Press,
@@ -140,8 +164,15 @@ impl<T: Runtime> Intake<T> {
         let config = Arc::clone(&self.jobs.ctx().config.borrow());
         let destination = ops_destination(&config);
         let desk = matches!(action, Action::Desk(_));
-        let authorized = || self.authorized_model_press(press, &config, destination.as_ref(), desk);
-        let room = if authorized() {
+        let watched = self.watched_model_room(press);
+        // A press from a watched room stays authorized only while the room is watched.
+        let authorized = || {
+            self.authorized_model_press(press, &config, destination.as_ref(), desk)
+                && (!watched || self.watched_model_room(press))
+        };
+        let room = if watched {
+            Ok(true)
+        } else if authorized() {
             self.is_model_channel(press, destination.as_ref(), config.discord.guild)
                 .await
         } else {

@@ -32,6 +32,7 @@ const OWNER: &str = "400000000000000001";
 const OTHER: &str = "400000000000000002";
 const CH: &str = "600000000000000001";
 const OPS: &str = "600000000000000002";
+const UNWATCHED: &str = "600000000000000099";
 const OTHER_GUILD: &str = "500000000000000098";
 #[cfg(unix)]
 const LANE: &str = "model-lane";
@@ -199,7 +200,16 @@ fn board_commands_answer_the_owner_privately_in_any_watched_room() {
         .collect();
     assert_eq!(
         names,
-        ["work", "usage", "workers", "alerts", "refresh", "channels"]
+        [
+            "work",
+            "usage",
+            "workers",
+            "alerts",
+            "refresh",
+            "channels",
+            "models",
+            "assignments"
+        ]
     );
 
     let usage = board(&fake, "usage", "usage");
@@ -246,14 +256,7 @@ fn board_commands_answer_the_owner_privately_in_any_watched_room() {
     let refused = "This command is not available here.";
     let other = board_in(&fake, GUILD, OTHER, CH, "other", &view);
     assert_eq!(other["content"], refused);
-    let unwatched = board_in(
-        &fake,
-        GUILD,
-        OWNER,
-        "600000000000000099",
-        "unwatched",
-        &view,
-    );
+    let unwatched = board_in(&fake, GUILD, OWNER, UNWATCHED, "unwatched", &view);
     assert_eq!(unwatched["content"], refused);
     let bare = board_in(&fake, GUILD, OWNER, CH, "bare", &json!([]));
     assert!(
@@ -296,6 +299,33 @@ fn a_work_list_opened_by_command_stops_its_session() {
             .starts_with("Work stopped."),
         "{done}"
     );
+    assert!(hub.stop().success());
+}
+
+#[test]
+#[cfg(unix)]
+fn models_opened_by_command_change_a_session_from_a_watched_room() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    live_model_panel(&hub, &fake);
+    let before = stored_lane(&hub);
+    let menu = board(&fake, "models", "models");
+    let view = json!([{"name": "models", "type": 1}]);
+    let foreign = board_in(&fake, OTHER_GUILD, OWNER, CH, "foreign-models", &view);
+    assert_eq!(
+        foreign["content"],
+        "Open Models in the ops channel or a watched channel of the configured server."
+    );
+    let binding = target_binding(&menu, &format!("Work session {LANE}"));
+    let models = ModelPanel::new(&fake, CH, OWNER);
+    let picker = models.choices(&menu, binding);
+    let data = models.manual_model(&picker, binding, LITERAL);
+    let message = picker["id"].as_str().unwrap();
+    let answer = callback(&fake, || fake.interact(OWNER, CH, message, 5, &data));
+    applied(&fake, &picker, &answer, LITERAL);
+    let after = stored_lane(&hub);
+    assert_same_session(&before, &after);
+    assert_eq!(after["model"], LITERAL);
     assert!(hub.stop().success());
 }
 
@@ -833,7 +863,7 @@ fn models_picker_changes_only_the_lead_and_persists_the_selection() {
             })
         };
     let owner_refusal = "Only Master";
-    let room_refusal = "currently configured ops channel";
+    let room_refusal = "Open Models in the ops channel";
     for (n, (guard, expected, actor)) in [
         ("owner", owner_refusal, (OTHER, APP, OPS, GUILD)),
         (
@@ -841,7 +871,8 @@ fn models_picker_changes_only_the_lead_and_persists_the_selection() {
             owner_refusal,
             (OWNER, "500000000000000099", OPS, GUILD),
         ),
-        ("room", room_refusal, (OWNER, APP, CH, GUILD)),
+        ("room", room_refusal, (OWNER, APP, UNWATCHED, GUILD)),
+        ("server", room_refusal, (OWNER, APP, CH, OTHER_GUILD)),
     ]
     .into_iter()
     .enumerate()
@@ -1089,7 +1120,7 @@ fn models_accept_numeric_ops_channels_outside_the_configured_guild() {
     assert_private_text(&opened.body, "No sessions are running.");
     assert_private_text(
         &in_dm().body,
-        "Open Models in the currently configured ops channel.",
+        "Open Models in the ops channel or a watched channel of the configured server.",
     );
     assert!(hub.stop().success());
 }
@@ -1117,7 +1148,7 @@ fn models_distinguish_named_ops_channel_lookup_failure_from_a_wrong_guild() {
     });
     assert_private_text(
         &wrong_guild.body,
-        "Open Models in the currently configured ops channel.",
+        "Open Models in the ops channel or a watched channel of the configured server.",
     );
     let retry_message =
         "Could not verify the configured ops channel. Try Models again in a moment.";

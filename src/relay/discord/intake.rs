@@ -2046,7 +2046,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// The room is watched now, and the owner's accounts are still those this intake started with.
-    fn command_allowed(&self, channel: Snowflake) -> bool {
+    pub(super) fn command_allowed(&self, channel: Snowflake) -> bool {
         self.watches_command_room(channel, false)
             && self.rooms_only(&self.jobs.ctx().config.borrow().discord)
     }
@@ -2074,10 +2074,10 @@ impl<T: Runtime> Intake<T> {
             NativeCommand::Board(Some(command)) => CommandAction::Board(command),
             NativeCommand::Board(None) => CommandAction::Refuse(match self.language {
                 Language::Korean => {
-                    "사용법: /board work, usage, workers, alerts, refresh 또는 channels".into()
+                    "사용법: /board work, usage, workers, alerts, refresh, channels, models 또는 assignments".into()
                 }
                 Language::English => {
-                    "Usage: /board work, usage, workers, alerts, refresh or channels".into()
+                    "Usage: /board work, usage, workers, alerts, refresh, channels, models or assignments".into()
                 }
             }),
             NativeCommand::Superkit(command) => CommandAction::Superkit(if !owner {
@@ -2159,6 +2159,8 @@ impl<T: Runtime> Intake<T> {
         let mut answer = if enabled {
             match command {
                 BoardCommand::Work => return self.work_page(0, lang).await,
+                BoardCommand::Models => return self.models_page(guild, lang),
+                BoardCommand::Assignments => return self.assignments_page(guild, lang).await,
                 BoardCommand::Usage => self.jobs.ops_press(PanelAction::Usage, channel).await,
                 BoardCommand::Workers => self.jobs.ops_press(PanelAction::Workers, channel).await,
                 BoardCommand::Alerts(on) => self.jobs.set_alerts(on).await,
@@ -2424,7 +2426,9 @@ fn board_command() -> (&'static str, Value) {
                 }]
             },
             view("refresh", "Refresh the ops panel"),
-            view("channels", "Choose the channels Cataly watches")
+            view("channels", "Choose the channels Cataly watches"),
+            view("models", "Change the model of a running session"),
+            view("assignments", "Choose the model that handles a category")
         ]
     });
     (name, command)

@@ -435,6 +435,8 @@ pub(super) enum BoardCommand {
     Alerts(bool),
     Refresh,
     Channels,
+    Models,
+    Assignments,
 }
 
 #[derive(Clone)]
@@ -489,6 +491,8 @@ fn board_command(data: &Value) -> Option<BoardCommand> {
         "workers" => Some(BoardCommand::Workers),
         "refresh" => Some(BoardCommand::Refresh),
         "channels" => Some(BoardCommand::Channels),
+        "models" => Some(BoardCommand::Models),
+        "assignments" => Some(BoardCommand::Assignments),
         _ => None,
     }
 }
@@ -762,6 +766,8 @@ mod tests {
             ("workers", BoardCommand::Workers),
             ("refresh", BoardCommand::Refresh),
             ("channels", BoardCommand::Channels),
+            ("models", BoardCommand::Models),
+            ("assignments", BoardCommand::Assignments),
         ] {
             assert_eq!(parse(json!([{"name": name, "type": 1}])), Some(command));
             assert_eq!(

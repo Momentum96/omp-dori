@@ -643,7 +643,7 @@ has no chat session to answer messages.
 
 **Assign a category without editing the file.** Tell Cataly “Have Opus handle the
 Development category”, “Who handles each category?” or “Unassign Development”.
-Or open **Assignments** on the Ops panel, choose the category and pick a model or
+Or open **Assignments** on the Ops panel or with `/board assignments`, choose the category and pick a model or
 clear the assignment. Only the owner can change it. Cataly opens a local headless work
 session and saves its key as `answer_work`. No separate bot or manual reload is needed.
 The session counts against the usual work limits. Use the home channel for management.
@@ -1688,7 +1688,12 @@ watched server channel or thread with `/board`. The answers are private:
 - `/board workers`: choose a worker to see its details;
 - `/board alerts` with `on` or `off`: `off` silences new alerts for `mute` from now;
 - `/board refresh`: refresh the panel, once a minute at most;
-- `/board channels`: choose the watched channels, in the configured `guild` only.
+- `/board channels`: choose the watched channels, in the configured `guild` only;
+- `/board models`: open Models;
+- `/board assignments`: open Assignments.
+
+The Models and Assignments controls work in the ops channel and, in the configured `guild`, in
+any watched channel or thread.
 
 These need `[ops] destination`.
 
