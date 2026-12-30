@@ -1,12 +1,25 @@
 //! Work-session actions on owner proof cards and the optional live ops panel.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{Intake, Language, Press, Runtime, log};
 use crate::jobs::ops::work::Action;
 use crate::sys::secrets;
 
 impl<T: Runtime> Intake<T> {
+    /// The private list of open work sessions from `offset`.
+    pub(in crate::relay::discord) async fn work_page(
+        &self,
+        offset: usize,
+        lang: Language,
+    ) -> Value {
+        let counts = self.lanes.ops_counts().await;
+        match counts.work_error {
+            Some(why) => json!({"content": secrets::mask(&why)}),
+            None => crate::jobs::ops::render::work::page(&counts.work, offset, lang),
+        }
+    }
+
     pub(super) async fn work_press(&self, press: &Press, action: Action<'_>, lang: Language) {
         if let Err(error) = self
             .rest
@@ -39,13 +52,7 @@ impl<T: Runtime> Intake<T> {
                 };
                     json!({"content": text})
                 }
-                Action::Page(offset) => {
-                    let counts = self.lanes.ops_counts().await;
-                    match counts.work_error {
-                        Some(why) => json!({"content": secrets::mask(&why)}),
-                        None => crate::jobs::ops::render::work::page(&counts.work, offset, lang),
-                    }
-                }
+                Action::Page(offset) => self.work_page(offset, lang).await,
                 Action::InvalidStop => json!({"content": match lang {
                     Language::Korean => "이 중지 버튼은 유효하지 않습니다.",
                     Language::English => "This stop button is invalid.",

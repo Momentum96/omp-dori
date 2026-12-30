@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- On Discord, the owner can use the ops panel from any watched server channel or
+  thread. `/board work`, `usage`, `workers`, `alerts`, `refresh` and `channels`
+  answer privately, without scrolling to the pinned panel.
+
 ## 0.3.4 (2026-12-30)
 
 - Cataly automatically retries missed follow-ups, including final timer and

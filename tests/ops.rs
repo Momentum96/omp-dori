@@ -20,9 +20,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::TestHub;
-#[cfg(unix)]
-use support::discord::{APP, Gw};
-use support::discord::{FakeDiscord, GUILD, Seen, dm_channel};
+use support::discord::{APP, FakeDiscord, GUILD, Gw, Seen, dm_channel};
 #[cfg(unix)]
 use support::panel_models::{
     ModelPanel, apply_manual, choice_result, component, original_path, submission_result,
@@ -139,6 +137,185 @@ fn answers(fake: &FakeDiscord) -> Vec<Value> {
 
 fn press(fake: &FakeDiscord, user: &str, message: &str, id: &str) -> Value {
     callback(fake, || fake.press(user, OPS, message, id)).body
+}
+
+/// The private answer to `/board` with `options`, sent by `user` from `room` in `guild`.
+fn board_in(
+    fake: &FakeDiscord,
+    guild: &str,
+    user: &str,
+    room: &str,
+    token: &str,
+    options: &Value,
+) -> Value {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fake.gw(Gw::Dispatch(
+        "INTERACTION_CREATE",
+        json!({
+            "id": (710_000_000_000_000_000u64 + n).to_string(),
+            "application_id": APP, "type": 2, "channel_id": room, "guild_id": guild,
+            "token": token, "member": {"user": {"id": user}},
+            "data": {"name": "board", "type": 1, "options": options}
+        }),
+    ));
+    let answer = fake.wait(WAIT, |f| {
+        f.original(token)
+            .filter(|m| m["content"].is_string() || m["components"].is_array())
+    });
+    assert_private(&answer);
+    answer
+}
+
+fn board(fake: &FakeDiscord, token: &str, name: &str) -> Value {
+    let options = json!([{"name": name, "type": 1}]);
+    board_in(fake, GUILD, OWNER, CH, token, &options)
+}
+
+fn discord_healthy(hub: &TestHub) {
+    hub.until(WAIT, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+}
+
+#[test]
+fn board_commands_answer_the_owner_privately_in_any_watched_room() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "en");
+    hub.start();
+    panel(&fake);
+    pinned(&fake);
+    discord_healthy(&hub);
+    let registered = fake.wait(WAIT, |f| {
+        f.calls("POST", "/commands")
+            .into_iter()
+            .find(|c| c.body["name"] == "board")
+    });
+    let names: Vec<&str> = registered.body["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["work", "usage", "workers", "alerts", "refresh", "channels"]
+    );
+
+    let usage = board(&fake, "usage", "usage");
+    assert!(usage.to_string().contains("## 📊 Usage details"), "{usage}");
+    let work = board(&fake, "work", "work");
+    assert!(
+        work.to_string().contains("No open work sessions."),
+        "{work}"
+    );
+    let workers = board(&fake, "workers", "workers");
+    assert_eq!(workers["content"], "No workers are configured.");
+    let channels = board(&fake, "channels", "channels");
+    assert_eq!(
+        channels["components"][0]["components"][0]["custom_id"],
+        "ops:watched"
+    );
+    // The panel's own channel is looked up: this room has no panel to wait for.
+    let refresh = board(&fake, "refresh", "refresh");
+    assert!(
+        refresh["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("⏳ Just updated. Try again in"),
+        "{refresh}"
+    );
+
+    // Unlike the button, repeating a state keeps it.
+    let alerts = |token: &str, state: &str| {
+        let options = json!([{"name": "alerts", "type": 1,
+            "options": [{"name": "state", "type": 3, "value": state}]}]);
+        board_in(&fake, GUILD, OWNER, CH, token, &options)["content"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    for token in ["off-1", "off-2"] {
+        assert!(alerts(token, "off").starts_with("🔕 Alerts muted for 1 hour"));
+    }
+    for token in ["on-1", "on-2"] {
+        assert_eq!(alerts(token, "on"), "🔔 Alerts are on again.");
+    }
+
+    let view = json!([{"name": "usage", "type": 1}]);
+    let refused = "This command is not available here.";
+    let other = board_in(&fake, GUILD, OTHER, CH, "other", &view);
+    assert_eq!(other["content"], refused);
+    let unwatched = board_in(
+        &fake,
+        GUILD,
+        OWNER,
+        "600000000000000099",
+        "unwatched",
+        &view,
+    );
+    assert_eq!(unwatched["content"], refused);
+    let bare = board_in(&fake, GUILD, OWNER, CH, "bare", &json!([]));
+    assert!(
+        bare["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Usage: /board")
+    );
+    let picker = json!([{"name": "channels", "type": 1}]);
+    let foreign = board_in(&fake, OTHER_GUILD, OWNER, CH, "foreign", &picker);
+    assert_eq!(
+        foreign["content"],
+        "Only Master may change the watched channels."
+    );
+    assert!(hub.stop().success());
+}
+
+#[test]
+#[cfg(unix)]
+fn a_work_list_opened_by_command_stops_its_session() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    live_model_panel(&hub, &fake);
+    let run = stored_lane(&hub)["run_id"].as_str().unwrap().to_string();
+    let stop = format!("ops:stop:{run}:{LANE}");
+    let list = board(&fake, "list", "work");
+    let button = &list["components"][0]["components"][0]["accessory"];
+    assert_eq!(button["custom_id"], stop);
+    let pressed = callback(&fake, || {
+        fake.press(OWNER, CH, list["id"].as_str().unwrap(), &stop);
+    });
+    let token = pressed.path.rsplit('/').nth(1).unwrap();
+    let done = fake.wait(WAIT, |f| {
+        f.original(token).filter(|m| m["content"].is_string())
+    });
+    assert!(
+        done["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Work stopped."),
+        "{done}"
+    );
+    assert!(hub.stop().success());
+}
+
+#[test]
+#[cfg(unix)]
+fn board_commands_need_the_panel() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "en");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("cataly-ops", "elsewhere"));
+    hub.start();
+    discord_healthy(&hub);
+    for name in ["work", "refresh"] {
+        let answer = board(&fake, name, name);
+        assert_eq!(
+            answer["content"],
+            "The ops panel is off. Set `[ops] destination` to use it."
+        );
+    }
+    assert!(hub.stop().success());
 }
 
 #[test]

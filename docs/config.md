@@ -1680,6 +1680,18 @@ with every limit, cut at the end to fit one message), 🔄 refresh (once a minut
 (silences new alerts for `mute`; while muted it turns green and unmutes; the panel keeps
 updating), 📡 watched channels, and Models.
 
+When Discord sends interactions through the Gateway, the owner can also use the panel from any
+watched server channel or thread with `/board`. The answers are private:
+
+- `/board work`: the open work sessions, with their Stop buttons;
+- `/board usage`: every usage limit;
+- `/board workers`: choose a worker to see its details;
+- `/board alerts` with `on` or `off`: `off` silences new alerts for `mute` from now;
+- `/board refresh`: refresh the panel, once a minute at most;
+- `/board channels`: choose the watched channels, in the configured `guild` only.
+
+These need `[ops] destination`.
+
 **Models** opens a private list of the running sessions, including Cataly. Select a session to see its current
 model and suggestions from the hub configuration and that session's OMP host. You can also enter
 an exact `provider/id` with an optional thinking level such as `:high` or `:auto`. Cataly verifies
