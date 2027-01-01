@@ -43,6 +43,7 @@ macro_rules! route {
 }
 
 pub(crate) mod away;
+pub(crate) mod bots;
 pub(crate) mod form;
 pub(crate) mod gateway;
 pub(crate) mod intake;
@@ -356,6 +357,9 @@ struct Limits {
     global: Option<Instant>,
 }
 
+/// A thread's parent is fixed. A non-thread's parent is a category and may change.
+type ChannelInfo = (ChannelType, Option<Snowflake>);
+
 /// A REST client for one bot.
 pub(crate) struct Rest {
     base: Base,
@@ -365,7 +369,7 @@ pub(crate) struct Rest {
     guild: Option<Snowflake>,
     bot_id: OnceCell<Snowflake>,
     limits: Mutex<Limits>,
-    channel_types: Mutex<HashMap<Snowflake, ChannelType>>,
+    channel_types: Mutex<HashMap<Snowflake, ChannelInfo>>,
 }
 
 impl fmt::Debug for Rest {
@@ -561,7 +565,7 @@ impl Rest {
         }
     }
 
-    async fn channel_type(&self, id: Snowflake) -> Result<ChannelType, String> {
+    async fn channel_type(&self, id: Snowflake) -> Result<ChannelInfo, String> {
         if let Some(t) = self
             .channel_types
             .lock()
@@ -572,15 +576,27 @@ impl Rest {
         }
         let channel = self.channel(id).await.map_err(|e| e.why)?;
         let kind = channel_kind(&channel).ok_or("Discord did not report the channel type")?;
+        let parent = if kind.is_thread() {
+            let Some(parent) = channel
+                .get("parent_id")
+                .and_then(Value::as_str)
+                .and_then(Snowflake::parse)
+            else {
+                return Ok((kind, None));
+            };
+            Some(parent)
+        } else {
+            None
+        };
         cache_type(
             &mut self
                 .channel_types
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
             id,
-            kind,
+            (kind, parent),
         );
-        Ok(kind)
+        Ok((kind, parent))
     }
 
     /// Posts `text` to `dest` in parts; `seed` names the logical message for its nonces.
@@ -591,7 +607,7 @@ impl Rest {
         seed: &str,
         checks: &Checks,
     ) -> Posted {
-        self.post_with(dest, text, seed, checks, &[]).await
+        self.post_with(dest, text, seed, checks, &[], None).await
     }
 
     pub(crate) fn prepare_post_text(text: &str, checks: &Checks) -> Result<PostText, String> {
@@ -610,13 +626,14 @@ impl Rest {
     }
 
     /// [`Rest::post`] with `files` attached to the last part (EVR req. 66).
-    pub(crate) async fn post_with(
+    async fn post_with(
         &self,
         dest: &ChannelRef,
         text: &str,
         seed: &str,
         checks: &Checks,
         files: &[Upload<'_>],
+        bots: Option<&crate::lanes::bots::Bots>,
     ) -> Posted {
         let refuse = |channel, why: String| Posted {
             channel,
@@ -631,19 +648,27 @@ impl Rest {
             Ok(id) => id,
             Err(why) => return refuse(None, why),
         };
-        match self.channel_type(channel).await {
-            Ok(ChannelType::GuildForum | ChannelType::GuildMedia) => {
+        let at = match self.channel_type(channel).await {
+            Ok((ChannelType::GuildForum | ChannelType::GuildMedia, _)) => {
                 return refuse(
                     Some(channel),
                     "a forum or media channel takes no plain post; target one of its threads"
                         .into(),
                 );
             }
-            Ok(_) => {}
+            Ok((kind, parent)) if kind.is_thread() => parent,
+            Ok(_) => Some(channel),
             Err(why) => return refuse(Some(channel), format!("channel not readable: {why}")),
-        }
-        self.post_parts(channel, text, seed, files, Kind::Idempotent)
-            .await
+        };
+        self.post_parts(
+            channel,
+            text,
+            seed,
+            files,
+            Kind::Idempotent,
+            bots.map(|bots| (bots, at)),
+        )
+        .await
     }
 
     /// Sends to a caller-verified text channel, without retrying an uncertain POST.
@@ -653,7 +678,7 @@ impl Rest {
         text: PostText,
         seed: &str,
     ) -> Posted {
-        self.post_parts(channel, text, seed, &[], Kind::Single)
+        self.post_parts(channel, text, seed, &[], Kind::Single, None)
             .await
     }
 
@@ -664,6 +689,7 @@ impl Rest {
         seed: &str,
         files: &[Upload<'_>],
         kind: Kind,
+        lane: Option<(&crate::lanes::bots::Bots, Option<Snowflake>)>,
     ) -> Posted {
         let mut posted = Posted {
             channel: Some(channel),
@@ -671,6 +697,12 @@ impl Rest {
             outcome: Sent::Confirmed,
         };
         for (index, part) in parts.iter().enumerate() {
+            if let Some((bots, at)) = lane
+                && let Err(why) = bots.check_lane(at).await
+            {
+                posted.outcome = Sent::Rejected(why);
+                break;
+            }
             let body = json!({ "content": part, "nonce": nonce(seed, index) });
             let attached = if index + 1 == parts.len() { files } else { &[] };
             match self.create_as(channel, body, attached, kind).await {
@@ -974,7 +1006,7 @@ impl Rest {
     ) -> Result<Option<Snowflake>, String> {
         // Only messages of text and announcement channels start threads.
         if !matches!(
-            self.channel_type(channel).await?,
+            self.channel_type(channel).await?.0,
             ChannelType::GuildText | ChannelType::GuildAnnouncement
         ) {
             return Ok(None);
@@ -1501,12 +1533,12 @@ fn thread_of(message: &Value, channel: Snowflake) -> Option<Snowflake> {
         .flatten()
 }
 
-/// Caches a channel's type; a full cache starts over (`CHANNEL_TYPES_MAX`).
-fn cache_type(cache: &mut HashMap<Snowflake, ChannelType>, id: Snowflake, kind: ChannelType) {
+/// Caches a channel's type and thread parent; a full cache starts over (`CHANNEL_TYPES_MAX`).
+fn cache_type(cache: &mut HashMap<Snowflake, ChannelInfo>, id: Snowflake, info: ChannelInfo) {
     if cache.len() >= CHANNEL_TYPES_MAX {
         cache.clear();
     }
-    cache.insert(id, kind);
+    cache.insert(id, info);
 }
 
 #[cfg(test)]
@@ -1670,7 +1702,7 @@ mod tests {
             cache_type(
                 &mut cache,
                 Snowflake::parse(&n.to_string()).unwrap(),
-                ChannelType::GuildText,
+                (ChannelType::GuildText, None),
             );
         }
         assert!(cache.len() <= CHANNEL_TYPES_MAX, "{}", cache.len());

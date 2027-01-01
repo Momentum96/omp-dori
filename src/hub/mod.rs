@@ -1124,8 +1124,16 @@ fn lanes(
     superkit_activation: &crate::omp::superkit::Activation,
     lead: &Arc<Lead<Hosted>>,
 ) -> Arc<crate::lanes::Lanes<Hosted>> {
-    let (rest, lead, nudged) = (jobs.clone(), Arc::clone(lead), Arc::clone(lead));
-    crate::lanes::Lanes::new(crate::lanes::Env {
+    let (discord, lead, nudged) = (jobs.clone(), Arc::clone(lead), Arc::clone(lead));
+    let rest: crate::relay::discord::threads::MakeRest =
+        Arc::new(move |config: &Config| discord.ctx().discord(config));
+    let bots = crate::lanes::bots::Bots::new(
+        config.clone(),
+        store.clone(),
+        jobs.stream().clone(),
+        crate::relay::discord::bots::BotRooms::new(config.clone()),
+    );
+    let lanes = crate::lanes::Lanes::new(crate::lanes::Env {
         config: config.clone(),
         omp: Arc::clone(omp),
         store: store.clone(),
@@ -1143,11 +1151,13 @@ fn lanes(
         bridge_link: Arc::new(crate::omp::extension::check_for_start),
         lead_live: Arc::new(move || lead.snapshot().is_some()),
         lead_nudge: Arc::new(move || nudged.nudge()),
-        threads: Arc::new(crate::relay::discord::threads::DiscordThreads::new(
-            config.clone(),
-            Arc::new(move |config: &Config| rest.ctx().discord(config)),
-        )),
-    })
+        threads: Arc::new(
+            crate::relay::discord::threads::DiscordThreads::new(config.clone(), rest)
+                .with_bots(Arc::clone(&bots)),
+        ),
+    });
+    lanes.set_bots(bots);
+    lanes
 }
 
 /// Live session facts for scheduled quota checks and the optional ops panel.

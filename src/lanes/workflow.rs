@@ -76,7 +76,8 @@ impl<R: Runtime> Lanes<R> {
             return Ok(format!("{key}: {receipt}"));
         }
         let config = self.cfg();
-        if !config.discord.follow_threads || !config.discord.channels.contains(&channel) {
+        let watched = crate::relay::discord::intake::with_bots(self.bots(), &config.discord);
+        if !watched.follow_threads || !watched.channels.contains(&channel) {
             return Err(
                 "A new workflow needs a watched channel with follow_threads enabled.".into(),
             );
@@ -95,6 +96,9 @@ impl<R: Runtime> Lanes<R> {
         let source = format!("discord:{channel}/{id}");
         let digest = record::open_digest(&input, &valid, Some(&source), None, None);
         let _opening = Opening::enter(&self.opening, &key)?;
+        if let Some(bots) = self.bots() {
+            bots.check_open(&key, None).await?;
+        }
         let _request = Opening::enter(&self.open_requests, &request)?;
         if self
             .replayed_open(request.clone(), &digest, false)

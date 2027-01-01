@@ -187,7 +187,22 @@ impl<R: Runtime> Lanes<R> {
             }
             out.push(entry);
         }
-        Ok(Value::Array(out))
+        Ok(Value::Array(self.and_bots(out, key, all).await?))
+    }
+
+    /// The bots' tasks after the sessions; an exact key is one or the other.
+    async fn and_bots(
+        &self,
+        mut rows: Vec<Value>,
+        key: Option<&str>,
+        all: bool,
+    ) -> Result<Vec<Value>, String> {
+        if let Some(bots) = self.bots()
+            && (key.is_none() || rows.is_empty())
+        {
+            rows.extend(bots.status(key, all).await?);
+        }
+        Ok(rows)
     }
 
     /// A failed read must not make an empty inbox look confirmed or hide a live turn.

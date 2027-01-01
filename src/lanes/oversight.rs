@@ -937,21 +937,25 @@ impl<R: Runtime> Lanes<R> {
     }
 }
 
-fn work_message(rec: &Record, masked: &str, wakes: bool) -> Emit {
+fn work_message(key: &str, masked: &str, wakes: bool) -> Emit {
     let shown = evidence::cut(&evidence::display(masked), super::WAKE_TEXT);
-    Emit::new(EventKind::WorkMessage, Severity::Info, wakes, &rec.key)
-        .with("lane", &rec.key)
-        .with("run_id", &rec.run_id)
+    Emit::new(EventKind::WorkMessage, Severity::Info, wakes, key)
+        .with("lane", key)
         .with("text", shown)
 }
 
-/// The `work.message` for lane text no thread shows: it is for Cataly, and carries the whole masked
-/// text as its body, since the event's own text is cut.
-fn lane_words(rec: &Record, text: &str, wakes: bool) -> Emit {
+/// The `work.message` for words of a work session or a bot's task that Cataly hears: it carries the
+/// whole masked text as its body, since the event's own text is cut.
+pub(super) fn words(key: &str, text: &str, wakes: bool) -> Emit {
     let masked = crate::sys::secrets::mask(text);
-    let mut event = work_message(rec, &masked, wakes);
+    let mut event = work_message(key, &masked, wakes);
     event.body = Some(masked.into_owned());
     event
+}
+
+/// [`words`] of a lane that no thread shows, from this run of it.
+fn lane_words(rec: &Record, text: &str, wakes: bool) -> Emit {
+    words(&rec.key, text, wakes).with("run_id", &rec.run_id)
 }
 
 /// [`lane_words`] for lane text held from Cataly's thread: it wakes Cataly, marked for that thread.
@@ -976,7 +980,8 @@ fn report_event(
             event
         }
     } else {
-        work_message(rec, &crate::sys::secrets::mask(text), needs.is_some())
+        work_message(&rec.key, &crate::sys::secrets::mask(text), needs.is_some())
+            .with("run_id", &rec.run_id)
     };
     match needs {
         Some(who) => event.with("needs", who.as_str()),

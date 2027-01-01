@@ -99,6 +99,16 @@ impl<T: Runtime> Intake<T> {
                     Language::English => "This work session has already ended.".into(),
                 };
             }
+            Ok(outcome) if outcome == crate::lanes::bots::STOPPED => {
+                return match lang {
+                    Language::Korean => {
+                        "봇에게 맡긴 요청을 멈췄습니다. 그 스레드에 쓰면 이어서 진행합니다.".into()
+                    }
+                    Language::English => {
+                        "The bot's request was stopped. Write in its thread to go on.".into()
+                    }
+                };
+            }
             Ok(_) => {}
         }
         let follows = self.jobs.pr_list().await.ok();

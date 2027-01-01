@@ -12,6 +12,8 @@
 // The relay sessions use the POSIX fake OMP engine.
 #![cfg(unix)]
 
+#[path = "discord_relay/bots.rs"]
+mod bots;
 #[path = "discord_relay/category_answer_restart.rs"]
 mod category_answer_restart;
 #[path = "discord_relay/decisions.rs"]
@@ -200,6 +202,8 @@ fn reactions(fake: &FakeDiscord, message: &str) -> Vec<String> {
                 "⏳"
             } else if s.path.ends_with("/%E2%9C%85/@me") {
                 "✅"
+            } else if s.path.ends_with("/%E2%9A%A0%EF%B8%8F/@me") {
+                "⚠️"
             } else {
                 "?"
             };

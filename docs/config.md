@@ -138,6 +138,8 @@ trimmed, must not be empty). Default locations, next to the config file:
 | 한국AI통신 account, lines `account_id=…` and `api_key=…` | `secrets/koreaaitel` | `[phone] koreaaitel_file` |
 | Phone-call OpenAI key | `secrets/phone-key` | `[phone] key_file` |
 
+The [Bot Hub peer key](#bot-hub-bots-in-discord) lives with Bot Hub by default and has a 256-byte limit.
+
 Every `token_file` / `key_file` value must be an absolute path. A token file that is missing, empty,
 owned by someone else or readable by others is refused, and the error names only the path.
 
@@ -681,7 +683,7 @@ has no chat session to answer messages.
 | `idle_sleep_with_work` | boolean | `false` | | Allow idle chat to sleep even while work sessions are open. Work keeps running. Quiet progress waits; urgent reports still wake chat. This saves memory at the cost of starting OMP again on the next wake. `idle_sleep = "0s"` still disables sleep. Takes effect on reload. Remove this key before rolling back to a version that does not recognize it. |
 | `answers` | string | `"final"` | `final`, `tool` | How Cataly answers your messages. `final`: the hub posts the final message from the turn your message started and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to Cataly says to answer it with its tool (`cataly` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. An `answer` is final by default; `progress: true` posts a nonfinal progress report that leaves the owed reply open, and only a successfully delivered final answer settles it. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn started only by notices (a work session report or alert, a watched job's line) answers none of your messages, and its text is not posted: Cataly tells you with its tool, in the room the matter belongs to. |
 | `eval` | string | `"omp"` | `omp`, `on`, `ask`, `deny` | Browser and computer use in chat. `omp`: inherit OMP. `on`: enable both kernels with OMP approvals. `ask`: every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
-| `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it. A late stop or a turn that started later stops nothing. Stop a Tern session at its terminal. In Slack a leading bot mention does not count as part of the word. On Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
+| `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | In [Bot Hub rooms](#bot-hub-bots-in-discord) the rules below apply. Elsewhere, a message of yours that is exactly one of these, with no file, stops the turn under way in the room's work session or Cataly. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it. A late stop or a turn that started later stops nothing. Stop a Tern session at its terminal. In Slack a leading bot mention does not count as part of the word. On Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
 
 **Assign a category without editing the file.** Tell Cataly “Have Opus handle the
 Development category”, “Who handles each category?” or “Unassign Development”.
@@ -698,8 +700,9 @@ work threads keep their own routing. Messages already handed off keep their orig
 
 **Per Discord category.** Set `work_threads` in `[cataly.categories.<id>]` to choose who
 answers in the work threads of one Discord category. Use the category ID, not a channel ID.
-For a forum post, the forum's category counts. Threads with no override, including those outside
-a category, follow `[cataly] work_threads`. The setting does not affect Telegram or Slack.
+For a forum post, the forum's category counts. OMP work threads with no override, including those
+outside a category, follow `[cataly] work_threads`. [Bot Hub rooms](#bot-hub-bots-in-discord)
+default to their own bot. The setting does not affect Telegram or Slack.
 
 For example, to let work sessions take their own threads in the research category and have
 Cataly take all other work threads:
@@ -825,6 +828,126 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   `cataly relay release <relay:room/message>`. Only the owner can do this. Later messages
   can proceed; a stale ID or a different kind of hold is refused. Send a new request if you
   still want that work done.
+
+### Bot Hub bots in Discord
+
+Set up `[cataly]` chat and `[discord]` with your `owner` and watched `channels`. Use a server
+channel as `home` and keep `follow_threads = true` to talk in task threads. Check the Discord
+permissions in [`cataly setup`](#cataly-setup), especially Manage Channels, Manage Threads,
+Create Public Threads and Send Messages in Threads.
+
+**Register Cataly.** Set up the bots you want in Bot Hub first. With Bot Hub stopped, run these
+commands in its folder, replacing `pickle keyring` with the built-in bots or registered peers
+you want Cataly to use.
+
+```sh
+python3 -B bothub.py peers lead cataly pickle keyring
+python3 -B bothub.py peers list
+```
+
+Start Bot Hub and its workers again and check them with `python3 -B bothub.py doctor`.
+Cataly calls the peer API directly. You can skip Bot Hub's OMP extension and Discord bridge.
+Enable the connection by adding `[cataly.bothub]` to your configuration, even when using
+both defaults below. A peer key alone does not enable it. Reload the configuration or restart
+Cataly. The bot channels and pending turns start only after Discord verifies the bot and owner.
+
+If Bot Hub runs on another machine, copy `peer-cataly.key` to Cataly's machine, readable only by
+the account that runs Cataly. Then forward the peer port from Bot Hub's machine over SSH:
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+  -R 127.0.0.1:8092:127.0.0.1:8092 <cataly-host>
+```
+
+Use the same port number on both ends. Bot Hub refuses requests addressed to a different port.
+Let your service manager keep this command running. If it reports that the port is taken after a
+lost connection, end the earlier SSH session on Cataly's machine.
+
+| `[cataly.bothub]` key | Default | What to set |
+|---|---|---|
+| `url` | `http://127.0.0.1:8092` | Bot Hub's peer base URL **without** `/peer`. Cataly appends it. Use HTTPS off loopback. Keep the owner port private. |
+| `key_file` | `~/.bothub/peer-cataly.key` | Absolute path on Cataly's machine to Cataly's own peer key. Use an owner-only file (`600`). Never supply Bot Hub's owner key. |
+
+**Find your bots.** Cataly makes one Discord category, **Bot Hub**, and in it a channel for each
+bot you registered it for. A bot you connect later gets its channel in about a minute. Each channel
+carries the bot's name: the one you gave it, or its Bot Hub ID until then. A Dot keeps its name
+from Bot Hub when both hubs run on the same machine. Rename the channel or ask Cataly to give
+the bot a name that no other bot has. Discord writes channel names in lower case with hyphens. A
+name you tell Cataly keeps its spelling in answers. You can call a bot by its name or its Bot Hub
+ID.
+
+**Start a task.** Ask “Which bots can you use?” (`work.bots`), then “Have Pickle draft a
+checklist for the launch.” Cataly opens a task (`work.open`) as a public thread in the first
+bot's channel, one thread per task. Cataly watches these channels automatically. Write a title
+and `request` suitable for everyone in the channel. An `origin` or file cannot stand in for that
+brief. Repeat the same `request_id` on an open or `id` on a send to avoid a second request.
+
+Give Cataly's role in the server **Manage Webhooks** so that each bot answers under its own name
+and picture. The setup invite does not ask for this permission because only this feature uses it.
+Cataly makes one webhook per bot channel. Without the permission, Cataly posts the answers
+with the bot's name on top. Requests and notices in the thread always come from Cataly.
+
+Check who can see the home channel before you start. Cataly reuses rooms by their saved IDs, so
+you can rename the category or move a channel. An unrelated room with the same name stays
+separate. A channel you delete comes back only when its bot gets new work. When Cataly creates a
+room, it copies the home channel's role and member overrides for viewing, posting, creating public
+threads, posting in threads, reading history, reacting, attaching files and embedding links. If home
+is a public thread, its parent supplies the overrides. A private thread cannot be home here. Later
+changes to home do not update those copies. If you move home to another server or the permissions
+no longer match, Cataly stops posting in the old room, including replies already in progress.
+To restore delivery there, use a home on the same server with matching permissions.
+
+**Talk to a bot.** Write in its channel to start a task. Cataly adds you to its thread. Write there
+to continue. By default the room's bot answers. Start with “Cataly, …” to reach Cataly instead.
+Set `work_threads = "cataly"` in `[cataly.categories.<id>]` with the bots' category ID to send
+the messages in all their channels and threads to Cataly. `"work"` restores direct delivery. The global
+`[cataly] work_threads` and `answer_work` do not select the recipient in these rooms.
+A channel's external review assignment leaves existing task threads with their bots.
+
+- Start with one or more names, as in “Pickle, Keyring, Pickle, draft the checklist, review it,
+  then revise it.” Each bot answers in order with as much recent thread text as fits. Repeat a
+  name for another turn. Cataly can do the same with `bots` on `work.open` or `work.send` and
+  gets the answers together when its round ends. A request can name up to eight speakers,
+  counting repeats.
+- Write your request in the message itself. Attachments and quoted context alone do not start
+  a turn. Cataly marks an attachment without a request as blocked. File details and links
+  travel with your text as data. Bots get no access
+  to Cataly's working files through this connection. Include any excerpts they need. Answers
+  over 6,000 characters appear as a preview with the full `answer.md` attached.
+- Ask Cataly to invite you (`work.invite`, optionally with a reason) or take you out
+  (`work.dismiss`). Cataly also invites you when a bot cannot go on without you, such as after an
+  expired login. An automatic invitation lasts until the affected bots
+  recover, even if a different bot answers. Dismissal changes thread membership. Anyone who can
+  read the channel can still read the thread.
+
+**Limits and stopping.** Each turn can use provider quota. Bot Hub enforces its own permissions, queues,
+provider restrictions and five-hour dispatch limits on built-in routes. A registered worker
+reserves its own jobs. A quota or login refusal ends that request, including later speakers.
+Cataly tells you instead of trying another account. If delivery is uncertain, check the bot's
+app before deciding whether to ask again. Bot Hub does not tell
+Cataly whether a bot's app or worker is connected. The thread says once when a bot has had a
+request for 10 minutes without an answer. Queue time does not count. Restarting Cataly does
+not repeat a wait notice. A new request or a different reason for waiting gets its own notice.
+Each prompt can include
+up to 32 KiB of request and context. The request takes priority. Cataly keeps 128 KiB of recent
+thread text for context and includes up to 8 KiB per previous message. `work.read` returns up
+to 40 recent entries within a 128 KiB text budget. Check tasks with `cataly status work --all`.
+
+Use **Stop** on the ops panel or ask Cataly to stop a task (`work.stop`). In rooms that go
+directly to a bot, send a configured `stop_words` entry alone to stop that thread's task or,
+in the bot's channel, every active task there. Cataly drops pending turns and tries to withdraw
+jobs it sees queued in Bot Hub. If a worker takes a job between the check and cancellation,
+Bot Hub can pause that route as uncertain. A job already seen running can finish and consume
+usage. Cataly drops its later answer. Stop cannot recall a post already sent to Discord.
+Write again in the thread to continue. `work.close` also dismisses you. Cataly must cite your
+message to stop or close a bot task on your behalf.
+
+Before rollback, finish or stop bot tasks and remove `[cataly.bothub]`. Earlier versions cannot
+resume these tasks. Removing the table disables the connection but leaves task keys and
+Discord threads reserved. Enabling it again resumes pending work. Resetting Discord forgets bot rooms,
+tasks and their receipts on this hub. To revoke
+access, stop Bot Hub, run `python3 -B bothub.py peers unlink cataly pickle` for each target
+using its Bot Hub ID, then restart Bot Hub.
 
 ### Guidance review
 
@@ -1511,7 +1634,8 @@ queue_expiry = "24h"
 ## `[outgoing]`
 
 Only words and characters you list here block outgoing text. The refusal names the match.
-A literal `{field}` in a reply is ordinary text.
+A literal `{field}` in a reply is ordinary text. When a Bot Hub bot's answer matches, its thread
+says that the answer was kept out, and Cataly can still tell you what it says.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|

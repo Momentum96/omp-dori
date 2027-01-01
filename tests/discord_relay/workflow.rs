@@ -2,6 +2,7 @@
 //! accepted command here ends in a refusal; a workflow that runs needs stock OMP.
 
 use super::*;
+use rusqlite::OptionalExtension;
 use std::fmt::Write as _;
 
 const NAMES: [&str; 5] = [
@@ -17,7 +18,14 @@ const UNWATCHED: &str = "600000000000000099";
 
 /// A live hub with work sessions and managed Superkit off; `local` declares a plugin folder.
 fn workflow_hub(fake: &FakeDiscord, local: bool) -> (TestHub, PathBuf) {
-    let mut hub = relay_hub(fake, &[], "\n[hub]\nlanguage = \"en\"\n");
+    let (mut hub, cwd) = workflow_setup(fake, local);
+    hub.start();
+    ready(&hub);
+    (hub, cwd)
+}
+
+fn workflow_setup(fake: &FakeDiscord, local: bool) -> (TestHub, PathBuf) {
+    let hub = relay_hub(fake, &[], "\n[hub]\nlanguage = \"en\"\n");
     let cwd = hub.root.join("work");
     let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
     write!(
@@ -36,8 +44,6 @@ fn workflow_hub(fake: &FakeDiscord, local: bool) -> (TestHub, PathBuf) {
         .unwrap();
     }
     hub.write_config(&config);
-    hub.start();
-    ready(&hub);
     (hub, cwd)
 }
 
@@ -205,6 +211,14 @@ fn discord_workflow_in_a_thread_goes_only_to_its_open_work_session() {
     assert!(hub.stop().success());
 }
 
+fn session_thread(session: &Value) -> &str {
+    session["thread"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("discord:")
+        .unwrap()
+}
+
 #[test]
 fn discord_workflow_in_a_channel_opens_one_thread_and_one_work_session() {
     let fake = FakeDiscord::start();
@@ -231,10 +245,7 @@ fn discord_workflow_in_a_channel_opens_one_thread_and_one_work_session() {
     let sessions = work_sessions(&hub);
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     assert_eq!(sessions[0]["key"], key.as_str());
-    let room = sessions[0]["thread"]
-        .as_str()
-        .and_then(|t| t.strip_prefix("discord:"))
-        .unwrap();
+    let room = session_thread(&sessions[0]);
     assert_eq!(fake.channel_now(room).unwrap()["parent_id"], CH);
     // The failed start retains the bound session and thread, not a delivery in doubt.
     assert_eq!(sessions[0]["state"], "held");
@@ -244,6 +255,127 @@ fn discord_workflow_in_a_channel_opens_one_thread_and_one_work_session() {
     let file = sessions[0]["session_file"].as_str().unwrap();
     let transcript = std::fs::read_to_string(file).unwrap_or_default();
     assert!(!transcript.contains(MARK), "{transcript}");
+    assert!(hub.stop().success());
+}
+
+/// Aligning the table for Discord splits this short turn into multiple posts.
+fn multipart_reply(first: &str, last: &str) -> String {
+    let rows = (0..57)
+        .map(|i| format!("| step | {i} |"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{first}\n| Project stage description for this work item | n |\n|---|---|\n{rows}\n{last}"
+    )
+}
+
+#[test]
+fn a_workflow_in_a_bot_channel_keeps_its_original_audience() {
+    let fake = FakeDiscord::start();
+    let bothub = support::bothub::FakeBothub::start();
+    let (mut hub, _) = workflow_setup(&fake, true);
+    let config = std::fs::read_to_string(hub.config_path())
+        .unwrap()
+        .replace("[lead]", "[cataly]");
+    hub.write_config(&format!("{config}{}", bothub.config(&hub)));
+    let hidden = json!([{"id":GUILD,"type":0,"allow":"0","deny":"1024"}]);
+    fake.overwrites(CH, hidden.clone());
+    hub.start();
+    ready(&hub);
+    // Discord creates the rooms before intake watches CH and both bot channels.
+    hub.until(WAIT, || {
+        (status(&hub)["health"]["watched_channels"] == 3).then_some(())
+    });
+    let modu = bots::rooms(&fake).unwrap().1.remove("modu").unwrap();
+    let check_command = |id, token: &str, channel: &str, expected: &str| {
+        send(&fake, &slash(id, token, "super-plan", channel, &task(MARK)));
+        let result = answer(&fake, token);
+        assert!(result.contains(expected), "{token}: {result}");
+    };
+    let refused = "does not advertise super-plan";
+    let id = id_now(1);
+    check_command(id, "start", &modu, refused);
+    let key = format!("super-plan-{id}");
+    let sessions = work_sessions(&hub);
+    let room = session_thread(&sessions[0]);
+    assert_eq!(fake.channel_now(room).unwrap()["parent_id"], modu);
+    fake.gw(Gw::Dispatch(
+        "THREAD_CREATE",
+        json!({"id":room,"parent_id":modu}),
+    ));
+    hub.call(
+        "lane",
+        json!({"op":"reopen","key":key,"note":"Ordinary work in this thread"}),
+    )
+    .unwrap();
+    desk_idle(&hub);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let reply = |hub: &TestHub, label: &str, text: &str| -> i64 {
+        let before = db
+            .query_row("SELECT MAX(id) FROM events", [], |row| row.get(0))
+            .unwrap();
+        hub.fixture("omp", "lane-answer.json", Some(&json!(text).to_string()));
+        hub.call(
+            "lane",
+            json!({"op":"send","key":key,"text":format!("LOCAL_DIRECT_{label}")}),
+        )
+        .unwrap();
+        before
+    };
+    let not_posted = |hub: &TestHub, after: i64, marker: &str| {
+        hub.until(WAIT, || db.query_row(
+            "SELECT 1 FROM events WHERE id > ?2 AND kind = 'work.alert' AND fields ->> '$.what' = 'last words not posted' AND fields ->> '$.lane' = ?1",
+            rusqlite::params![key, after], |_| Ok(())
+        ).optional().unwrap());
+        assert!(
+            !fake
+                .calls("POST", "/channels/")
+                .iter()
+                .any(|call| call.body.to_string().contains(marker)),
+            "{marker}"
+        );
+    };
+
+    check_command(id_now(2), "normal", room, refused);
+    reply(&hub, "normal", "NORMAL_REPLY");
+    fake.wait(WAIT, |f| posts_with(f, room, "NORMAL_REPLY").pop());
+    desk_idle(&hub);
+
+    // The first part is already visible, but Discord hasn't acknowledged it yet.
+    let visible = fake.bot_messages(room).len();
+    let ack = fake.hold_create(room);
+    let before = reply(
+        &hub,
+        "parts",
+        &multipart_reply("FIRST_OK", "FORBIDDEN_TAIL"),
+    );
+    fake.wait(WAIT, |f| posts_with(f, room, "FIRST_OK").pop());
+    fake.overwrites(&modu, json!([]));
+    drop(ack);
+    not_posted(&hub, before, "FORBIDDEN_TAIL");
+    assert_eq!(fake.bot_messages(room).len(), visible + 1);
+    desk_idle(&hub);
+
+    check_command(id_now(3), "wider", room, "audience");
+    let before = reply(&hub, "wider", "WIDER_REPLY");
+    not_posted(&hub, before, "WIDER_REPLY");
+    desk_idle(&hub);
+
+    fake.overwrites(&modu, hidden);
+    check_command(id_now(4), "restored", room, refused);
+    reply(&hub, "restored", &multipart_reply("RESTORED", "TAIL_OK"));
+    fake.wait(WAIT, |f| posts_with(f, room, "TAIL_OK").pop());
+    desk_idle(&hub);
+    assert!(hub.stop().success());
+
+    // Keep Discord sending configured but resume without Bot Hub or Discord intake.
+    let intake = format!("owner = \"{OWNER}\"\nchannels = [\"{CH}\"]\n");
+    hub.write_config(&config.replace(&intake, ""));
+    fake.overwrites(&modu, json!([]));
+    hub.start();
+    desk_idle(&hub);
+    let before = reply(&hub, "resumed", "RESUMED_REPLY");
+    not_posted(&hub, before, "RESUMED_REPLY");
     assert!(hub.stop().success());
 }
 

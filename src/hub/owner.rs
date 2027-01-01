@@ -474,6 +474,26 @@ async fn superkit(hub: &Hub, op: &str, input: &Value) -> Result<String, String> 
     Ok(done.into())
 }
 
+async fn review(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<String, String> {
+    let config = hub.config();
+    let bots = hub.lanes.bots();
+    let settings = crate::relay::discord::intake::with_bots(bots, &config.discord);
+    let (word, seq) = review_word(&hub.store, &settings, input).await?;
+    if bots.is_some_and(|b| b.owns_thread(&word.room)) {
+        return Err("review controls do not change a Cataly work thread".into());
+    }
+    let external = match op {
+        "review.reserve" => Some(true),
+        "review.release" => Some(false),
+        _ => None,
+    };
+    let done =
+        crate::relay::review::control(&hub.store, &word.room, seq, external, config.hub.language)
+            .await?;
+    record(hub, op, &word, &done, false).await;
+    Ok(done)
+}
+
 /// Runs one owner-bound op of [`OPS`] on the owner's word.
 pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<String, String> {
     match op {
@@ -483,23 +503,7 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
         }
         "superkit.enable" | "superkit.disable" => return superkit(hub, op, input).await,
         "review.reserve" | "review.release" | "review.status" => {
-            let config = hub.config();
-            let (word, seq) = review_word(&hub.store, &config.discord, input).await?;
-            let external = match op {
-                "review.reserve" => Some(true),
-                "review.release" => Some(false),
-                _ => None,
-            };
-            let done = crate::relay::review::control(
-                &hub.store,
-                &word.room,
-                seq,
-                external,
-                config.hub.language,
-            )
-            .await?;
-            record(hub, op, &word, &done, false).await;
-            return Ok(done);
+            return review(hub, op, input).await;
         }
         "persona.set" => {
             let (word, complete) = persona_word(&hub.store, input).await?;

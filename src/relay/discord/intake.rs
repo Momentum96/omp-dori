@@ -24,12 +24,14 @@ use super::tap::{DISPATCHES, Seen, Tap};
 use super::threadless::Threadless;
 use super::types::{self, BoardCommand, CommandInteraction, Gate, NativeCommand};
 use super::{CALLBACK_BUDGET, DONE, Rest, RestError, SEEN, Snowflake, nonce};
+use crate::config::session::Bothub;
 use crate::config::{Config, DiscordSettings, Language};
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent, Snapshot, Workflow};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::jobs::ops::render::{self, PanelAction};
 use crate::jobs::ops::status::LeadState;
+use crate::lanes::bots::Bots;
 use crate::log;
 use crate::relay::http::{Base, status_class};
 pub(crate) use crate::relay::intake::Shared;
@@ -53,6 +55,9 @@ const PAGES_MAX: usize = 100;
 const THREADS_MAX: usize = 128;
 /// Cached thread lookups (DISC-IN req. 10).
 const LOOKUPS_MAX: usize = 256;
+/// The most channels one pending lookup names: every one the config can list, and the bots'
+/// (`lanes::bots`), of which a server holds no more than Discord lets it have.
+const PARENTS_MAX: usize = crate::config::DISCORD_CHANNELS_MAX + 500;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The handling round runs at least this often while work is open.
 const TICK: Duration = Duration::from_secs(3);
@@ -519,6 +524,36 @@ impl From<RestError> for HistoryError {
     }
 }
 
+/// `[discord]` with the bots' channels (`lanes::bots`) watched too. Cataly made those, so
+/// the config does not list them; the home stays the one the config gives.
+pub(crate) fn with_bots(bots: Option<&Arc<Bots>>, config: &DiscordSettings) -> DiscordSettings {
+    watched(bots.filter(|b| b.ready()), config)
+}
+
+fn watched(bots: Option<&Arc<Bots>>, config: &DiscordSettings) -> DiscordSettings {
+    let mut settings = config.clone();
+    settings.home = config.home();
+    if let Some(bots) = bots {
+        for channel in bots.channels() {
+            if !settings.channels.contains(&channel) {
+                settings.channels.push(channel);
+            }
+        }
+    }
+    settings
+}
+
+/// A change to channels or home alone keeps the verified connection.
+pub(super) fn rooms_only(now: &DiscordSettings, new: &DiscordSettings) -> bool {
+    if now == new {
+        return true;
+    }
+    let mut same = new.clone();
+    same.channels.clone_from(&now.channels);
+    same.home = now.home;
+    same == *now
+}
+
 /// Maps a REST failure at start to how intake stops.
 fn rest_stop(what: &str, e: &RestError) -> Stop {
     if e.status == Some(401) {
@@ -560,21 +595,36 @@ pub(crate) async fn run<T: Runtime>(
             );
             async move {
                 shared.set(|h| {
+                    h.bot = None;
+                    h.buttons = false;
                     h.owner = config.discord.owner.map(|o| o.to_string());
                     h.watched_channels = None;
+                    h.followed_threads = 0;
                     h.last_round_ms = None;
                     h.connected_ms = None;
                     h.caught_up = false;
                 });
-                let started = Intake::start(&shared, &env, &config, &stop).await;
+                let intake = match Intake::start(&shared, &env, &config, &stop).await {
+                    Ok(intake) => intake,
+                    Err(stop) => return stop,
+                };
+                // Only this successful attempt can arrange rooms, serve bot tools or resume turns.
+                let bots = env.lanes.bots().zip(intake.bothub.as_ref());
+                let _active = bots.map(|(bots, hub)| {
+                    bots.bind(&config, hub, Arc::clone(&intake.rest), shared.writer())
+                });
                 // This connection can outlive many unrelated config reloads.
                 drop(config);
-                match started {
-                    Ok(intake) => tokio::select! {
-                        stop = Arc::clone(&intake).serve(stop, rx) => stop,
-                        end = intake.resolve_threads() => match end {},
-                    },
-                    Err(stop) => stop,
+                let work = async {
+                    match bots {
+                        Some((bots, _)) => Arc::clone(bots).run(shared.writer()).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    stop = Arc::clone(&intake).serve(stop, rx) => stop,
+                    end = intake.resolve_threads() => match end {},
+                    result = work => result.map_or_else(Stop::Retry, |()| Stop::Again),
                 }
             }
         },
@@ -596,6 +646,7 @@ pub(crate) struct Intake<T: Runtime> {
     /// The running `[discord]` settings; the watched channels and home change in place
     /// ([`Intake::rewatch`]), any other change restarts intake.
     settings: Mutex<DiscordSettings>,
+    bothub: Option<Bothub>,
     /// The owner's language for fixed card wording (DESIGN 12.2 A19).
     pub(super) language: crate::config::Language,
     pub(super) rest: Arc<Rest>,
@@ -700,6 +751,12 @@ impl<T: Runtime> Intake<T> {
             )));
         }
         let gateway_url = gateway_url(&rest, settings).await?;
+        let bothub = Bots::configured(config).cloned();
+        let bots = env.lanes.bots();
+        if let Some(bots) = bots {
+            bots.load(bothub.is_some()).await.map_err(Stop::Retry)?;
+        }
+        let settings = &watched(bots.filter(|_| bothub.is_some()), settings);
         let threadless = Arc::new(Threadless::default());
         let pipeline = Core::new(
             Arc::new(DiscordRelay {
@@ -735,6 +792,7 @@ impl<T: Runtime> Intake<T> {
             tap_retired: Mutex::new(false),
             events: Arc::clone(&env.events),
             settings: Mutex::new(settings.clone()),
+            bothub,
             language: config.hub.language,
             rest,
             bot,
@@ -778,8 +836,10 @@ impl<T: Runtime> Intake<T> {
             .map(|p| p.room)
             .collect();
         for &channel in channels {
-            self.watch(channel, None, known.contains(&channel.to_string()))
-                .await?;
+            let known = known.contains(&channel.to_string());
+            // A bot's channel can be new since this last ran.
+            let since = self.bot_since(channel).filter(|_| !known);
+            self.watch(channel, since, known).await?;
         }
         self.publish_scope();
         // Each queued room waits for its own history, even before READY (DISC-IN req. 28).
@@ -1000,16 +1060,16 @@ impl<T: Runtime> Intake<T> {
         self.settings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether `new` differs from the running settings in the watched channels and home only.
     fn rooms_only(&self, new: &DiscordSettings) -> bool {
-        let now = self.settings();
-        if *now == *new {
-            return true;
-        }
-        let mut same = new.clone();
-        same.channels.clone_from(&now.channels);
-        same.home = now.home;
-        same == *now
+        rooms_only(&self.settings(), new)
+    }
+
+    /// Only watch changes can keep the current Discord and Bot Hub bindings.
+    fn can_rewatch(&self, config: &Config) -> bool {
+        config.discord.intake()
+            && Tap::wanted(config) == self.voice
+            && self.rooms_only(&config.discord)
+            && Bots::configured(config) == self.bothub.as_ref()
     }
 
     /// Applies a new list of watched channels on the running connection (the ops
@@ -1044,7 +1104,8 @@ impl<T: Runtime> Intake<T> {
             if self.scope().listed.contains_key(&channel) {
                 continue;
             }
-            let since = (!self.settings().channels.contains(&channel)).then_some(applied);
+            let since = (!self.settings().channels.contains(&channel))
+                .then(|| self.bot_since(channel).unwrap_or(applied));
             if self.watch(channel, since, false).await? {
                 added += 1;
             }
@@ -1070,16 +1131,10 @@ impl<T: Runtime> Intake<T> {
         let Some((channel, at)) = next else {
             return Ok(());
         };
-        if at > Instant::now()
-            || !self
-                .jobs
-                .ctx()
-                .config
-                .borrow()
-                .discord
-                .channels
-                .contains(&channel)
-        {
+        if at > Instant::now() {
+            return Ok(());
+        }
+        if !self.in_force().channels.contains(&channel) {
             return Ok(());
         }
         if self.watch(channel, None, false).await? {
@@ -1161,10 +1216,17 @@ impl<T: Runtime> Intake<T> {
                 () = self.shared.kick.notified() => break Stop::Again,
                 _ = config.changed() => {
                     let config = Arc::clone(&config.borrow_and_update());
-                    if Tap::wanted(&config) != self.voice || !self.rooms_only(&config.discord) {
+                    if !self.can_rewatch(&config) {
                         break Stop::Again;
                     }
-                    if let Err(stop) = self.rewatch(&config.discord, config.applied_ms).await {
+                    let discord = with_bots(self.lanes.bots(), &config.discord);
+                    if let Err(stop) = self.rewatch(&discord, config.applied_ms).await {
+                        break stop;
+                    }
+                }
+                () = self.bot_channel() => {
+                    let discord = self.in_force();
+                    if let Err(stop) = self.rewatch(&discord, now_ms()).await {
                         break stop;
                     }
                 }
@@ -1189,6 +1251,27 @@ impl<T: Runtime> Intake<T> {
         };
         connection.cancel().await;
         end
+    }
+
+    /// `[discord]` now in force, with the bots' channels.
+    fn in_force(&self) -> DiscordSettings {
+        let config = Arc::clone(&self.jobs.ctx().config.borrow());
+        with_bots(self.lanes.bots(), &config.discord)
+    }
+
+    /// Messages above this ID in a bot's channel are for the bot; `None` for any other channel.
+    fn bot_since(&self, channel: Snowflake) -> Option<i64> {
+        self.bothub.as_ref()?;
+        let since = self.lanes.bots()?.since(channel)?;
+        Some(Snowflake::at_ms(since) - 1)
+    }
+
+    /// The next channel made for a bot.
+    async fn bot_channel(&self) {
+        match self.lanes.bots() {
+            Some(bots) => bots.channel_added.notified().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// A failed flag write must not strand a room or a listing retry after the last room drains.
@@ -1994,14 +2077,14 @@ impl<T: Runtime> Intake<T> {
     /// the config in force. A channel the owner dropped is out once that config is applied, when
     /// the picker reports the change, not only once [`Self::rewatch`] has followed it.
     fn queue_scope(&self, row: &QueueRow, snapshot: u64) -> QueueScope {
-        let config = self.jobs.ctx().config.borrow();
+        let config = self.in_force();
         let scope = self.scope();
         let Some(room) = Snowflake::parse(&row.room) else {
             return QueueScope::Removed;
         };
         let Some(watch) = queue_watch(
-            &config.discord.channels,
-            config.discord.follow_threads,
+            &config.channels,
+            config.follow_threads,
             room,
             row.parent.as_deref(),
         ) else {
@@ -2034,15 +2117,7 @@ impl<T: Runtime> Intake<T> {
                 _ => None,
             }
         };
-        room.is_some_and(|channel| {
-            self.jobs
-                .ctx()
-                .config
-                .borrow()
-                .discord
-                .channels
-                .contains(&channel)
-        })
+        room.is_some_and(|channel| self.in_force().channels.contains(&channel))
     }
 
     /// The room is watched now, and the owner's accounts are still those this intake started with.
@@ -2209,10 +2284,21 @@ impl<T: Runtime> Intake<T> {
         task: &str,
     ) -> String {
         let thread = self.watches_command_room(channel, true);
-        let (Ok(result) | Err(result)) = self
-            .lanes
-            .discord_workflow(channel, id, thread, workflow, task)
-            .await;
+        let run = async {
+            // Starting a new thread checks the source at creation. An existing
+            // work thread goes straight to work.send, bypassing message intake.
+            if thread && let Some(bots) = self.lanes.bots() {
+                let parent = {
+                    let scope = self.scope();
+                    scope.thread_parent(channel, scope.threads.get(&channel).copied())
+                };
+                bots.check_lane(parent).await?;
+            }
+            self.lanes
+                .discord_workflow(channel, id, thread, workflow, task)
+                .await
+        };
+        let (Ok(result) | Err(result)) = run.await;
         let mut reply = format!("/{} · {result}", workflow.name());
         if let Some((end, _)) = reply.char_indices().nth(1900) {
             reply.truncate(end);
