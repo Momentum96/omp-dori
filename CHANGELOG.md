@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Replies to other requests in the same room no longer delay a promised recurring update.
+  Rolling back restores the previous room-wide rule. No settings or data migration is needed.
+
 ## 0.3.7 (2027-01-02)
 
 - On Linux, if the hub's program file was replaced while it was running,
