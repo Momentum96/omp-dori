@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Set `lead_progress = false` under `[work]` to keep routine progress out of
+  Cataly's inbox while preserving report history, thread posts and requests
+  for action. The default is unchanged. Remove the key before rolling back
+  to a version that doesn't recognize it.
+
 ## 0.3.7 (2027-01-02)
 
 - On Linux, if the hub's program file was replaced while it was running,

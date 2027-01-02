@@ -541,7 +541,8 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             .read(move |r| r.route_batch(at, &selected))
             .await
             .map_err(|e| e.to_string())?;
-        let some_threads = hub.config().lead_takes_some_lane_threads();
+        let config = hub.config();
+        let some_threads = config.lead_takes_some_lane_threads();
         let mut refused = Vec::new();
         let mut through = page.through;
         for e in &page.events {
@@ -550,7 +551,8 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
                 || (some_threads
                     && e.kind == EventKind::LaneAlert.name()
                     && hub.lanes.cataly_takes_lane(&e.subject).await?);
-            if !to_lead {
+            // Reports already live in the ledger. Keep final words, including spilled bodies.
+            if !to_lead || (!config.lanes.lead_progress && progress(e) && e.body_path.is_none()) {
                 continue;
             }
             let job = job_route(e);
