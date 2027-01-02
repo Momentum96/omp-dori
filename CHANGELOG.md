@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- When a work session records a message late, Cataly checks the original
+  transcript again on lane activity and at close. It updates confirmed
+  receipts without resending the message.
+
 ## 0.3.7 (2027-01-02)
 
 - On Linux, if the hub's program file was replaced while it was running,

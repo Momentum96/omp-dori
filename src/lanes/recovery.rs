@@ -248,22 +248,37 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Under this run's lane turn, before resuming or finishing a recorded close.
+    /// Under the lane turn. The caller saves the record if its doubt cleared.
     /// A prior recovery may already have confirmed the batch but not saved the lane.
-    pub(super) async fn recover_inbox(&self, rec: &mut Record, rev: Revision) {
-        let key = rec.key.as_str();
-        self.mailbox(key).recover_doubted().await;
-        if let Some(id) = rec.doubted_delivery()
-            && let Ok(Some(state)) = self.delivery_state(key, id).await
-            && state == "delivered"
-        {
-            rec.doubt = None;
-            if let Err(error) = self.save(rec, Some(rev), None).await {
-                log::warn(
-                    "work receipt not updated",
-                    &[("lane", &key), ("error", &error)],
-                );
+    pub(super) async fn reconcile_inbox(&self, rec: &mut Record) -> bool {
+        self.mailbox(&rec.key).recover_doubted().await;
+        let Some(id) = rec.doubted_delivery() else {
+            return false;
+        };
+        match self.delivery_state(&rec.key, id).await {
+            Ok(Some(state)) if state == "delivered" => {
+                rec.doubt = None;
+                true
             }
+            Ok(_) => false,
+            Err(error) => {
+                log::warn(
+                    "work receipt not read",
+                    &[("lane", &rec.key), ("error", &error)],
+                );
+                false
+            }
+        }
+    }
+
+    pub(super) async fn recover_inbox(&self, rec: &mut Record, rev: Revision) {
+        if self.reconcile_inbox(rec).await
+            && let Err(error) = self.save(rec, Some(rev), None).await
+        {
+            log::warn(
+                "work receipt not updated",
+                &[("lane", &rec.key), ("error", &error)],
+            );
         }
     }
 

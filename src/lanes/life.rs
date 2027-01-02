@@ -842,6 +842,9 @@ impl<R: Runtime> Lanes<R> {
             rev = self.save(&rec, Some(rev), None).await?;
         }
         if intent.step == "hook" {
+            // The writer may have recorded the last entry as it exited. Save any cleared
+            // doubt with the cleaned step, after it has informed worktree preservation.
+            self.reconcile_inbox(&mut rec).await;
             if rec.empty_workspace.is_some() {
                 intent
                     .receipt
@@ -952,6 +955,36 @@ impl<R: Runtime> Lanes<R> {
         crate::omp::usage::lease(&path, &[id]).await.ok()?.free(id)
     }
 
+    /// The confirmation beat stops at doubt. Check the mailbox, since the lane's single
+    /// doubt may name another batch or a direct steer. Only the current watch may act.
+    async fn check_late_receipts(&self, key: &str, session: &Arc<R::Session>) {
+        let warn = |error: String| {
+            crate::log::warn(
+                "late work receipts not checked",
+                &[("lane", &key), ("error", &error)],
+            );
+        };
+        match self.mailbox(key).in_doubt_count().await {
+            Ok(0) => return,
+            Err(error) => return warn(error.to_string()),
+            Ok(_) => {}
+        }
+        let _turn = match self.turn(key).await {
+            Ok(turn) => turn,
+            Err(error) => return warn(error),
+        };
+        if !self.session(key).is_some_and(|s| Arc::ptr_eq(&s, session)) {
+            return;
+        }
+        match self.load(key).await {
+            Ok((mut rec, rev)) if rec.open() && rec.intent.is_none() => {
+                self.recover_inbox(&mut rec, rev).await;
+            }
+            Ok(_) => {}
+            Err(error) => warn(error),
+        }
+    }
+
     /// Follows one lane session: lost on an exit not asked for (LANE req. 67), the held-lane turn
     /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, shortly after a user
     /// message and on a beat while a written batch is unconfirmed, oversight wakes, and the lane's
@@ -1034,6 +1067,7 @@ impl<R: Runtime> Lanes<R> {
                     if self.mailbox(&key).unconfirmed().await {
                         self.flush_inbox(&key, &session, false).await;
                     }
+                    self.check_late_receipts(&key, &session).await;
                     continue;
                 }
             };
@@ -1090,6 +1124,7 @@ impl<R: Runtime> Lanes<R> {
                         .await;
                     }
                     self.flush_inbox(&key, &session, false).await;
+                    self.check_late_receipts(&key, &session).await;
                     self.nudge.notify_one();
                     // Let the relay see the idle session even if its category changed mid-turn.
                     self.answered.notify_one();
@@ -1433,6 +1468,96 @@ mod tests {
             ReceiptState::Delivered
         );
         assert_eq!(fake.seen("prompt").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_workflow_receipts_settle_on_lane_activity_and_close_without_replay() {
+        use crate::host::inbox::{ReceiptState, batch_text, workflow_sender};
+        use crate::host::testing::{Fake, spec};
+        use crate::host::{Workflow, headless};
+        use serde_json::json;
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-late-receipts");
+        let (lanes, mut rec) = super::super::tests::registration_lane(store, &dir).await;
+        let fake = Fake::start();
+        let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        rec.session_id = Some(fake.session_id());
+        rec.session_file = Some(fake.file().display().to_string());
+        rec.checks.clear();
+        rec.doubt = Some("unconfirmed; delivery first".into());
+        lanes.save(&rec, Some(rev), None).await.unwrap();
+        lanes
+            .live_map()
+            .insert(rec.key.clone(), Arc::clone(&session));
+
+        let original = dir.join("original.jsonl");
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        let workflow = Workflow::Superstack;
+        let sender = workflow_sender(workflow);
+        let batch = |id| batch_text(id, &[(&sender, 0, "kickoff")]);
+        for (row, id) in [(1, "first"), (2, "second")] {
+            db.execute(
+                "INSERT INTO deliveries (id, target, handle, session_id, session_file, kind, text,
+                                         state, created_ms, sent_ms) VALUES
+                 (?1, 'workflow:registration', 'h', 's', ?2, 'wake', ?3, 'in_doubt', 1, 1)",
+                rusqlite::params![id, original.to_str().unwrap(), batch(id)],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO inbox (id, target, sender, text, urgent, owner, state, delivery_id,
+                                    created_ms, updated_ms) VALUES
+                 (?1, 'workflow:registration', ?2, 'kickoff', 1, 0, 'in_doubt', ?3, 1, 1)",
+                rusqlite::params![row, sender, id],
+            )
+            .unwrap();
+        }
+        let entry =
+            |text: String| json!({"type":"message","message":{"role":"user","content":text}});
+        let first = entry(headless::workflow_prompt(workflow, &batch("first")));
+        let second = entry(headless::workflow_prompt(workflow, &batch("second")));
+        let quote = entry(format!("earlier input:\n{}", batch("second")));
+        std::fs::write(fake.file(), format!("{second}\n")).unwrap();
+        let mailbox = lanes.mailbox(&rec.key);
+        let quiet = |watched| {
+            let (tx, events) = tokio::sync::broadcast::channel(1);
+            tx.send((0, SessionEvent::Quiet)).unwrap();
+            let gate = lanes.inboxes.gate(&rec.key);
+            Arc::clone(&lanes).watch(rec.key.clone(), watched, events, gate)
+        };
+        quiet(Arc::clone(&session)).await;
+        assert_eq!(mailbox.in_doubt_count().await.unwrap(), 2);
+        std::fs::write(&original, format!("{first}\n{quote}\n")).unwrap();
+        let old = Fake::start();
+        let (stale, _) = old.bind(spec("old", None)).await.unwrap();
+        quiet(Arc::clone(&stale)).await;
+        assert_eq!(mailbox.in_doubt_count().await.unwrap(), 2);
+        stale.close(false).await.unwrap();
+        quiet(session).await;
+        let delivered = mailbox.receipt(None, 1).await;
+        assert_eq!(delivered.state, ReceiptState::Delivered);
+        assert_eq!(delivered.delivery_id.as_deref(), Some("first"));
+        let (mut active, rev) = lanes.load(&rec.key).await.unwrap();
+        assert!(active.doubt.is_none());
+        assert_eq!(mailbox.receipt(None, 2).await.state, ReceiptState::InDoubt);
+
+        active.doubt = Some("unconfirmed; delivery second".into());
+        lanes.save(&active, Some(rev), None).await.unwrap();
+        std::fs::write(&original, format!("{first}\n{quote}\n{second}\n")).unwrap();
+        assert_eq!(
+            lanes.close(&rec.key, "done", None).await.unwrap(),
+            "closed completed"
+        );
+        let (closed, _) = lanes.load(&rec.key).await.unwrap();
+        assert!(closed.doubt.is_none());
+        assert!(!closed.receipt.iter().any(|line| line.contains("in doubt")));
+        assert_eq!(mailbox.receipt(None, 1).await, delivered);
+        assert_eq!(
+            mailbox.receipt(None, 2).await.state,
+            ReceiptState::Delivered
+        );
+        assert_eq!(fake.seen("prompt"), [] as [serde_json::Value; 0]);
+        assert_eq!(old.seen("prompt"), [] as [serde_json::Value; 0]);
     }
 
     /// A turn's last assistant words come out once, at its end; a turn that goes on, a user's
