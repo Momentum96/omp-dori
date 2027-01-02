@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Set `idle_alerts = false` under `[workers.<name>]` to keep connection changes out of
+  the lead's inbox while that worker has no open or queued work. Checks and event history
+  continue. Remove the setting to restore the default or before rolling back.
+
 ## 0.3.7 (2027-01-02)
 
 - On Linux, if the hub's program file was replaced while it was running,
